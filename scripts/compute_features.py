@@ -384,6 +384,11 @@ def compute_features_one(symbol: str, df: pd.DataFrame) -> dict | None:
     feat["50sma_above_200sma"] = bool(smas[50].iloc[-1] > smas[200].iloc[-1]) if pd.notna(smas[200].iloc[-1]) else False
     sma200_30d_ago = smas[200].iloc[-22] if len(smas[200]) > 22 else np.nan
     feat["200sma_rising"] = bool(smas[200].iloc[-1] > sma200_30d_ago) if pd.notna(sma200_30d_ago) else False
+    # Rising EMAs, read by strategy_pullback ("a pullback to a RISING 20- or 50-EMA"):
+    # EMA20 above its value 5 sessions ago, EMA50 above its value 10 sessions ago.
+    # The early return above guarantees at least 60 bars, so both look-backs exist.
+    feat["ema_20_rising"] = bool(emas[20].iloc[-1] > emas[20].iloc[-6])
+    feat["ema_50_rising"] = bool(emas[50].iloc[-1] > emas[50].iloc[-11])
 
     # Consecutive days above EMA (for MA-respect)
     for n in [10, 20, 50]:

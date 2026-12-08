@@ -11,7 +11,8 @@ Reads features/latest.parquet only (no OHLCV re-read). A name qualifies when:
   INTACT — return_6m_pct > 0 (the up-move that we are buying the dip within)
   PULLED BACK — at least MIN_OFF_HIGH% below the 52w high (so it is a dip, not a
                 breakout) but not a crash (>= MAX_OFF_HIGH%), AND price sits
-                within NEAR_MA_PCT of a rising 20- or 50-EMA
+                within NEAR_MA_PCT of a rising 20- or 50-EMA (features columns
+                ema_20_rising / ema_50_rising: above the value 5 / 10 sessions ago)
   NOT BROKEN — close >= 0.98 * ema_50 (hasn't lost the mid MA)
 
 Zones:
@@ -164,7 +165,8 @@ def _parse_dry_run() -> bool:
 def pullback_signals(features: pd.DataFrame) -> pd.DataFrame:
     need = ["close", "ema_20", "ema_50", "sma_200", "above_200sma",
             "50sma_above_200sma", "200sma_rising", "rs_rank_6m",
-            "dist_from_52w_high_pct", "return_6m_pct", "atr_14"]
+            "dist_from_52w_high_pct", "return_6m_pct", "atr_14",
+            "ema_20_rising", "ema_50_rising"]
     if any(c not in features.columns for c in need):
         missing = [c for c in need if c not in features.columns]
         log(f"features missing columns {missing} — cannot run.")
@@ -173,7 +175,11 @@ def pullback_signals(features: pd.DataFrame) -> pd.DataFrame:
     df = features.copy()
     d20 = (df["close"] / df["ema_20"] - 1) * 100
     d50 = (df["close"] / df["ema_50"] - 1) * 100
-    near_ma = (d20.abs() <= NEAR_MA_PCT) | (d50.abs() <= NEAR_MA_PCT)
+    # An average counts only while it is RISING (the docstring's rule; until
+    # 2026-12 the slope was never checked). compute_features: EMA20 above its
+    # value 5 sessions ago, EMA50 above its value 10 sessions ago.
+    near_ma = (((d20.abs() <= NEAR_MA_PCT) & (df["ema_20_rising"] == True)) |
+               ((d50.abs() <= NEAR_MA_PCT) & (df["ema_50_rising"] == True)))
 
     q = df[
         (df["above_200sma"] == True) &
