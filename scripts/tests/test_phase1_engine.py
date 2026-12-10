@@ -234,6 +234,45 @@ def test_strategy_scoring() -> None:
           f"{sc['TIGHT']} vs {sc['STRETCHED']} (old: 45 vs 250, wrong way round)")
 
 
+def test_pullback_rising_ema(cf) -> None:
+    section("pullback: only a RISING 20/50 EMA counts")
+    n = 300
+    d = pd.bdate_range("2020-01-01", periods=n)
+
+    def frame(c):
+        return pd.DataFrame({"date": d, "open": c, "high": c * 1.01, "low": c * 0.99,
+                             "close": c, "volume": 1e6})
+    fu = cf.compute_features_one("UP", frame(100 * np.exp(np.linspace(0, 0.6, n))))
+    fd = cf.compute_features_one("DN", frame(100 * np.exp(np.linspace(0, -0.6, n))))
+    check("features: uptrend -> ema_20_rising and ema_50_rising",
+          fu["ema_20_rising"] is True and fu["ema_50_rising"] is True)
+    check("features: downtrend -> neither rising",
+          fd["ema_20_rising"] is False and fd["ema_50_rising"] is False)
+
+    pb = _load("pb", os.path.join(SCRIPTS, "strategy_pullback.py"))
+
+    def row(sym, ema20, ema50, r20, r50):
+        # every other rule passes: close 100 >= 0.98 x EMA50, 8% off the high, RS 80
+        return {"symbol": sym, "date": "2026-09-01", "close": 100.0, "ema_20": ema20,
+                "ema_50": ema50, "sma_200": 80.0, "above_200sma": True,
+                "50sma_above_200sma": True, "200sma_rising": True, "rs_rank_6m": 80.0,
+                "dist_from_52w_high_pct": -8.0, "return_6m_pct": 30.0, "atr_14": 2.0,
+                "return_1d_pct": 0.5, "ema_20_rising": r20, "ema_50_rising": r50}
+    f = pd.DataFrame([
+        row("RISE20", 99.0, 92.0, True, True),       # 1.0% over a rising EMA20
+        row("FALL20", 99.0, 92.0, False, True),      # near EMA20 only, and it is falling
+        row("RISE50", 94.0, 98.5, False, True),      # 6.4% from EMA20, 1.5% over a rising EMA50
+        row("FALLBOTH", 99.0, 98.5, False, False),   # near both, both falling
+    ])
+    got = set(pb.pullback_signals(f)["symbol"])
+    check("pullback: near a rising EMA20 -> kept", "RISE20" in got, str(sorted(got)))
+    check("pullback: near a falling EMA20 only -> dropped (old rule kept it)", "FALL20" not in got)
+    check("pullback: near a rising EMA50 -> kept although EMA20 falls", "RISE50" in got)
+    check("pullback: near both, both falling -> dropped", "FALLBOTH" not in got)
+    check("pullback: features without the rising columns -> no signals ('cannot run')",
+          pb.pullback_signals(f.drop(columns=["ema_20_rising", "ema_50_rising"])).empty)
+
+
 def test_momentum_index_relative() -> None:
     section("momentum gates on index-relative strength")
     mo = _load("mo", os.path.join(SCRIPTS, "strategy_momentum.py"))
@@ -644,6 +683,7 @@ def main() -> int:
     test_history_gating(cf)
     test_rs_alignment(cf)
     test_strategy_scoring()
+    test_pullback_rising_ema(cf)
     test_momentum_index_relative()
     test_pead_anchor()
     test_aggregation()
