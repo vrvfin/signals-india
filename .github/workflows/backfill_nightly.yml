@@ -221,12 +221,15 @@ jobs:
       # ── Stage 2: fetch fresh Annual Reports (3y, universe, newest-first) ─────
       # Only on full night slots (run_extras) so the ARs fetched here are extracted
       # by the T8 step the SAME slot — big AR PDFs must not age out (2-day retention).
-      # --target-pending 300 paces fetch to extract capacity (newest FY first).
+      # At most ~40 reports wait at a time (user 2026-12-23): one run reads 28 on a
+      # typical day and 46 at most, at ~10 MB each. --fresh-hours 48 = the T8 reader's
+      # --max-age-hours, so rows it can never read do not fill the limit. A company's
+      # reports are pulled together, so a run can go a few over.
       - name: T1b — fetch annual reports from Screener (10y universe)
         if: ${{ steps.sched.outputs.skip != 'true' && steps.sched.outputs.run_extras == 'true' && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || github.event.inputs.do_fetch == 'true') }}
         run: |
           python scripts/run_backfill.py --types annual_report --years 10 \
-            --max-companies 100 --target-pending 300
+            --max-companies 100 --target-pending 40 --fresh-hours 48
 
       # ── T8 — fresh Annual Reports: summarise ALL (not just PF), then judge ──
       # max-age guard keeps quota off stale legacy rows. Stage 2: FREE_POOL+BACKFILL
@@ -302,9 +305,9 @@ jobs:
         run: python scripts/build_derived_metrics.py
 
       # ── CLEANUP (every run — mirrors Phase 2 exactly) ───────────────────────
-      # Delete raw PDFs older than 2 days. Runs LAST so tonight's processed docs
-      # are cleaned up on the next run (they'll be 24h old then, cleaned at 48h).
-      # Same script, same retention, same policy as Phase 2's cleanup step.
+      # Deletes every PDF already summarised (user 2026-12-22), plus anything older than
+      # 2 days. Runs LAST, so what this run read is gone when it ends.
+      # Same script, same rules as Phase 2's cleanup step.
       - name: Cleanup raw PDFs older than 2 days
         # Run on any non-skipped slot even if an earlier step failed; but not on a
         # seasonally-skipped slot (nothing was fetched/extracted there).

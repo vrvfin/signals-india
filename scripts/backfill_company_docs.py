@@ -509,6 +509,7 @@ def backfill(symbol: str, isin: str = "", want_types: set[str] | None = None,
                     f"{d['title'][:40]} ({ext})")
         except Exception as exc:
             log(f"  ! {d['doc_type']:<14} error ({str(exc)[:80]}) — skip")
+            counts["save_fail"] = counts.get("save_fail", 0) + 1   # pulled, not saved
             continue
         known.add(dedup_key)
         if d["doc_type"] == "concall":
