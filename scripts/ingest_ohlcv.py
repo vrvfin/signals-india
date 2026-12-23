@@ -13,6 +13,7 @@ Usage:
     python scripts/ingest_ohlcv.py --backfill            # full history (period=10y) for missing files
     python scripts/ingest_ohlcv.py --period 6mo          # custom window (overrides incremental)
     python scripts/ingest_ohlcv.py --pilot --limit 50    # test on first 50 symbols
+    python scripts/ingest_ohlcv.py --dry-run             # report only, nothing written to Drive
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -39,6 +40,7 @@ _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:   # drive_io sits next to this file
     sys.path.insert(0, _SCRIPTS_DIR)
 from drive_io import retrying  # Drive reads wait out a short outage / rate limit
+from pipeline_skip_check import IST_OFFSET, PHASE1_SESSION_CUTOFF_IST_HOUR  # one cutoff for both
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 DEFAULT_BATCH_SIZE = 25
@@ -296,8 +298,62 @@ def junction_ok(df: pd.DataFrame, dates) -> bool:
     return True
 
 
+# ---------- Part-day bars ----------
+# While the market is open Yahoo serves today's bar as it stands so far. Stored as the
+# day's bar it stayed wrong for good, because a stored date was never looked at again:
+# 5,471 bars on 21 May and 3 Sep 2026 (runs before the close) and on 21 Sep (Yahoo late
+# at 16:00), confirmed against NSE's official file. Two rules:
+#   last_finished_day   a run before 16:00 IST does not store today's bar
+#   finished_versions   the newest stored bars are compared with Yahoo again on every run
+
+RECHECK_SESSIONS = 5    # newest stored sessions to compare
+MORE_VOLUME = 1.02      # a day's volume only grows: 2% more = the stored bar was cut short
+SAME_SCALE = 0.005      # price scales closer than this count as the same scale
+
+
+def last_finished_day(now_utc: datetime) -> pd.Timestamp:
+    """Newest date whose bar can be final: today from 16:00 IST on, yesterday before that."""
+    ist = now_utc + IST_OFFSET
+    unfinished = ist.hour < PHASE1_SESSION_CUTOFF_IST_HOUR
+    return pd.Timestamp(ist.date() - timedelta(days=1 if unfinished else 0))
+
+
+def finished_versions(stored: pd.DataFrame, fresh: pd.DataFrame):
+    """Recent stored bars that Yahoo now shows with more volume.
+    -> (rows to replace them with, on the stored price scale; one note per such bar)
+
+    Yahoo lowers past prices after a dividend, so its bar is put on the stored scale: the
+    close of the nearest session that was not cut short says how far apart the two are.
+    A gap above SCALE_TOL is a split the guard above has not settled yet: the bar is left
+    and looked at again on the next run."""
+    m = (stored.merge(fresh.dropna(), on="date", suffixes=("", "_new"))
+         .sort_values("date").reset_index(drop=True))
+    recent = stored["date"].drop_duplicates().nlargest(RECHECK_SESSIONS)
+    cut_short = (m["volume_new"] > m["volume"]) & (m["volume_new"] >= m["volume"] * MORE_VOLUME)
+    clean = m.index[~cut_short & (m["close"] > 0) & (m["close_new"] > 0)]
+    rows, notes = [], []
+    for i in m.index[cut_short & m["date"].isin(recent)]:
+        b = m.loc[i]
+        note = f"{b['date'].date()} volume {b['volume']:.0f} -> {b['volume_new']:.0f}"
+        if not len(clean):
+            notes.append(note + " LEFT, no clean session to compare prices with")
+            continue
+        near = m.loc[min(clean, key=lambda j: abs(j - i))]
+        scale = near["close"] / near["close_new"]
+        if abs(scale - 1.0) > SCALE_TOL:
+            notes.append(note + f" LEFT, price scales differ ({scale:.3f})")
+            continue
+        if abs(scale - 1.0) <= SAME_SCALE:
+            scale = 1.0
+        rows.append({"date": b["date"], "volume": b["volume_new"],
+                     **{c: b[f"{c}_new"] * scale for c in ("open", "high", "low", "close")}})
+        notes.append(note + f", close {b['close']:.2f} -> {rows[-1]['close']:.2f}")
+    return pd.DataFrame(rows, columns=list(stored.columns)), notes
+
+
 def merge_and_upload(drive, ohlcv_folder_id: str, symbol: str,
-                     new_df: pd.DataFrame, existing_files: dict[str, str]) -> dict:
+                     new_df: pd.DataFrame, existing_files: dict[str, str],
+                     dry_run: bool = False) -> dict:
     """Upsert new rows into the symbol's parquet on Drive."""
     filename = f"{symbol}.parquet"
     existing_id = existing_files.get(filename)
@@ -314,6 +370,7 @@ def merge_and_upload(drive, ohlcv_folder_id: str, symbol: str,
                 "total_rows": len(existing_df) if existing_df is not None else 0}
 
     rescaled = False
+    finished, notes = None, []
     if existing_df is not None and len(existing_df) > 0:
         existing_df["date"] = pd.to_datetime(existing_df["date"])
         # Split/bonus guard: if stored history is on a stale price scale
@@ -328,9 +385,11 @@ def merge_and_upload(drive, ohlcv_folder_id: str, symbol: str,
                 rescaled = True
             # else: leave stored data untouched (Yahoo-side inconsistency);
             # the append below is still safe — newest bars are on the live scale.
+        finished, notes = finished_versions(existing_df, new_df)
         max_existing_date = existing_df["date"].max()
         truly_new = new_df[new_df["date"] > max_existing_date]
-        merged = pd.concat([existing_df, truly_new], ignore_index=True)
+        parts = [existing_df, finished, truly_new] if len(finished) else [existing_df, truly_new]
+        merged = pd.concat(parts, ignore_index=True)      # keep="last": finished bars win
         merged = (merged.drop_duplicates(subset=["date"], keep="last")
                   .sort_values("date").reset_index(drop=True))
         rows_added = len(truly_new)
@@ -338,14 +397,17 @@ def merge_and_upload(drive, ohlcv_folder_id: str, symbol: str,
         merged = new_df
         rows_added = len(new_df)
 
-    if rows_added == 0 and not rescaled:
+    n_replaced = len(finished) if finished is not None else 0
+    recheck = {"bars_replaced": n_replaced, "recheck": "; ".join(notes)}
+    if rows_added == 0 and not rescaled and not n_replaced:
         return {"symbol": symbol, "status": "up_to_date",
-                "rows_added": 0, "total_rows": len(merged)}
+                "rows_added": 0, "total_rows": len(merged), **recheck}
 
-    upload_parquet(drive, ohlcv_folder_id, filename, merged, existing_id)
+    if not dry_run:
+        upload_parquet(drive, ohlcv_folder_id, filename, merged, existing_id)
     return {"symbol": symbol,
             "status": "ok_rescaled" if rescaled else "ok",
-            "rows_added": rows_added, "total_rows": len(merged)}
+            "rows_added": rows_added, "total_rows": len(merged), **recheck}
 
 
 # ---------- Main ----------
@@ -365,6 +427,8 @@ def main():
                              "shared-file writes — so threading is data-safe; "
                              "bounded to respect Drive API rate limits. Use 1 for "
                              "the original serial path.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Fetch, merge and report; write nothing to Drive.")
     args = parser.parse_args()
 
     period = args.period
@@ -373,7 +437,12 @@ def main():
 
     print("Stage 2c (v2) — Batched OHLCV ingest")
     print("-" * 50)
-    log(f"Mode: period={period}, batch_size={args.batch_size}")
+    log(f"Mode: period={period}, batch_size={args.batch_size}"
+        + (", DRY-RUN (no Drive writes)" if args.dry_run else ""))
+    # Decided once, so that every stock of a run ends on the same session.
+    newest_ok = last_finished_day(datetime.now(timezone.utc))
+    log(f"Newest session to store: {newest_ok.date()} "
+        f"(today's bar only from {PHASE1_SESSION_CUTOFF_IST_HOUR}:00 IST)")
 
     drive = get_drive_service()
     folder_id = os.environ["GDRIVE_FOLDER_ID"]
@@ -429,16 +498,20 @@ def main():
         # the main one. existing_files is read-only here (.get) so sharing it is safe.
         d = drive if workers == 1 else _thread_drive()
         try:
-            return merge_and_upload(d, ohlcv_folder_id, sym, fetched[sym], existing_files)
+            return merge_and_upload(d, ohlcv_folder_id, sym, fetched[sym], existing_files,
+                                    dry_run=args.dry_run)
         except Exception as e:
             return {"symbol": sym, "status": "upload_error", "detail": str(e)[:120]}
 
     results: list[dict] = []
+    held_back = 0
     t_start = time.time()
     pool = None if workers == 1 else ThreadPoolExecutor(max_workers=workers)
     for b_idx, batch in enumerate(batches, 1):
         b_start = time.time()
         fetched = fetch_ohlcv_batch(batch, period=period)
+        held_back += sum(bool((f["date"] > newest_ok).any()) for f in fetched.values())
+        fetched = {s: f[f["date"] <= newest_ok] for s, f in fetched.items()}
         to_process = [s for s in batch if s in fetched]
 
         # Parallelize the per-symbol download→merge→upload (the Drive-I/O cost).
@@ -479,7 +552,17 @@ def main():
     print(summary["status"].value_counts().to_string())
     total_rows = summary["rows_added"].fillna(0).sum()
     print(f"\nTotal rows added: {int(total_rows)}")
+    print(f"Stocks whose unfinished bar was left out: {held_back}")
+    rechecked = [(r["symbol"], r["recheck"]) for r in results if r.get("recheck")]
+    print(f"Part-day bars replaced: {sum(r.get('bars_replaced', 0) for r in results)}")
+    for sym, note in sorted(rechecked)[:40]:
+        print(f"  {sym:<12} {note}")
+    if len(rechecked) > 40:
+        print(f"  ... {len(rechecked) - 40} more stocks, all in the run log")
     print(f"Elapsed: {(time.time()-t_start)/60:.1f} min")
+    if args.dry_run:
+        log("DRY-RUN: nothing was written to Drive")
+        return
 
     # Refresh Google Drive client connection to prevent stale socket/SSLEOFError
     log("Refreshing Drive connection for run logs...")
