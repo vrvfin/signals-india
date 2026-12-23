@@ -325,6 +325,23 @@ def _needs_fetch(cov_row: dict | None, since_floor: str | None,
     return False, "covered"
 
 
+def waiting_by_type(queue: pd.DataFrame, fresh_hours: float = 0) -> dict:
+    """doc_type -> backfill documents waiting to be read, for --target-pending.
+
+    fresh_hours > 0 counts only documents queued within that many hours. The readers
+    skip anything older (their --max-age-hours) and its PDF is already deleted, so an
+    older row can never be read, yet it kept filling the limit: 263 annual-report rows
+    from November took up 263 of the 300 places (22 Dec 2026)."""
+    if queue.empty:
+        return {}
+    src = queue["source"].astype(str).str.strip().str.lower()
+    waiting = queue[(queue["status"].astype(str) == "pending") & src.eq("backfill")]
+    if fresh_hours:
+        cutoff = (datetime.now() - timedelta(hours=fresh_hours)).isoformat(timespec="seconds")
+        waiting = waiting[waiting["discovered_at"].astype(str) >= cutoff]
+    return waiting["doc_type"].astype(str).value_counts().to_dict()
+
+
 # --------------------------------------------------------------------------- #
 #  Main
 # --------------------------------------------------------------------------- #
@@ -359,6 +376,10 @@ def main() -> None:
                          "skip fetching that type; otherwise fetch only enough to "
                          "reach the target. Keeps fetch paced to extract capacity "
                          "so PDFs never age out before summarising.")
+    ap.add_argument("--fresh-hours", type=float, default=0,
+                    help="With --target-pending: count only waiting docs queued within "
+                         "this many hours (match the reader's --max-age-hours). Older "
+                         "rows can never be read. 0 = count every waiting row.")
     ap.add_argument("--refetch-days", type=int, default=30,
                     help="Skip a covered company's page if fetched within this many "
                          "days (default 30). New quarters are caught by the live feed.")
@@ -441,10 +462,7 @@ def main() -> None:
         cov_index = coverage_lookup(build_coverage(_q))
         log(f"Coverage view: {len(cov_index)} (company,doc_type) pairs known.")
         if not _q.empty and args.target_pending:
-            _src = _q["source"].astype(str).str.strip().str.lower()
-            _pend = _q[(_q["status"].astype(str) == "pending") & _src.eq("backfill")]
-            pending_by_type = (_pend["doc_type"].astype(str)
-                               .value_counts().to_dict())
+            pending_by_type = waiting_by_type(_q, args.fresh_hours)
     except Exception as _e:
         log(f"  WARNING: could not build coverage view ({str(_e)[:80]}) — "
             f"treating all as uncovered.")
@@ -516,7 +534,10 @@ def main() -> None:
             totals["fetched"] += 1
             for k in ("found", "new", "downloaded", "dup", "download_fail"):
                 totals[k] += int(counts.get(k, 0))
-            added_docs += int(counts.get("new", 0))   # fill-to-target accounting
+            # fill-to-target accounting: a PDF that was pulled but could not be saved
+            # counts too. On 21 Dec 2026 the Drive was full, every save failed, nothing
+            # was counted and one run pulled 655 reports.
+            added_docs += int(counts.get("new", 0)) + int(counts.get("save_fail", 0))
             # Page-check ledger: record only when the page actually PARSED. bcd
             # returns a 3-key dict on page-fetch failure (no 'dup' key) vs the full
             # 5-key dict otherwise — so 'dup' present == page parsed (found may be 0).
