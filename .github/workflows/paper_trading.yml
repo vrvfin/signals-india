@@ -1,0 +1,82 @@
+name: Paper trading (private Drive job)
+
+# Runs the evening job of the owner's paper-trading accounts: pretend money, public market data, no broker,
+# no orders sent anywhere. The code, the rules and the accounts live on PRIVATE Drive and are started by
+# scripts/drive_runner.py, so this PUBLIC log shows one status line; the job's own output goes to Drive
+# guru_config/logs/.
+#
+#   after Phase 1 ends (~17:15 IST, on time every weekday) -> the job waits for the exchange's
+#       end-of-day files (~19:30 IST), does the evening and mails it
+#   three timed slots a day                                -> backup only: GitHub starts these 4-21 h
+#       late; a run that finds the evening already done stops after a minute
+#   manual run, mode = dry                                 -> a rehearsal on a throwaway copy; saves and mails nothing
+#
+# One run at a time (concurrency); an evening is never done twice, and a missed one is caught up by the next run.
+
+on:
+  workflow_run:
+    workflows: ["Daily Pipeline Execution"]
+    types: [completed]
+  schedule:
+    - cron: "50 9,13,17 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "live = do the evening and mail it, dry = rehearse only"
+        type: choice
+        options: [live, dry]
+        default: live
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paper-trading
+  cancel-in-progress: false
+
+jobs:
+  evening:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      MODE: ${{ github.event.inputs.mode || 'live' }}
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r scripts/requirements.txt
+
+      - name: Write credentials from secrets
+        env:
+          GDRIVE_FOLDER_ID:                ${{ secrets.GDRIVE_FOLDER_ID }}
+          GDRIVE_OAUTH_CLIENT_SECRET_JSON: ${{ secrets.GDRIVE_OAUTH_CLIENT_SECRET_JSON }}
+          GDRIVE_OAUTH_TOKEN_JSON:         ${{ secrets.GDRIVE_OAUTH_TOKEN_JSON }}
+        run: |
+          mkdir -p _sec
+          printf '%s' "$GDRIVE_OAUTH_CLIENT_SECRET_JSON" > _sec/cs.json
+          printf '%s' "$GDRIVE_OAUTH_TOKEN_JSON"        > _sec/tk.json
+          {
+            echo "GDRIVE_FOLDER_ID=$GDRIVE_FOLDER_ID"
+            echo "GDRIVE_OAUTH_CLIENT_SECRET_PATH=$PWD/_sec/cs.json"
+            echo "GDRIVE_OAUTH_TOKEN_PATH=$PWD/_sec/tk.json"
+          } > .env
+
+      - name: The evening (private Drive job)
+        env:
+          GMAIL_USER:         ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          NOTIFY_EMAIL:       ${{ secrets.NOTIFY_EMAIL }}
+        run: |
+          echo "mode: $MODE"
+          if [ "$MODE" = "dry" ]; then
+            python scripts/drive_runner.py --job paper3 --extra=--dry-run
+          else
+            python scripts/drive_runner.py --job paper3
+          fi
