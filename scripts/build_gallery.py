@@ -1437,6 +1437,39 @@ def _decision_chip(dec, nb, nv) -> str:
             f'{dec}{frac} strat</span>')
 
 
+_IPO_RET_BARS = {"1m": 21, "3m": 63, "6m": 126, "12m": 252}   # = compute_features
+
+
+def _own_price_stats(odf) -> dict:
+    """Returns and 30-day average turnover (Rs cr) from a stock's own bars, for a new
+    listing Phase 1 has no features row for (it needs 60 bars). Same formulas as
+    compute_features, except that turnover averages the bars there are when under 30.
+    {} without usable prices."""
+    if odf is None or getattr(odf, "empty", True) \
+            or not {"date", "close", "volume"} <= set(odf.columns):
+        return {}
+    d = odf.sort_values("date")
+    close = pd.to_numeric(d["close"], errors="coerce")
+    vol = pd.to_numeric(d["volume"], errors="coerce")
+    ok = close.notna()
+    close, vol = close[ok], vol[ok]
+    if close.empty:
+        return {}
+    out = {f"return_{lb}_pct": (close.iloc[-1] / close.iloc[-1 - n] - 1) * 100
+           for lb, n in _IPO_RET_BARS.items() if len(close) > n}
+    out["_turn"] = float((close * vol).tail(30).mean() / 1e7)
+    return out
+
+
+def _fill_from_own_prices(out, own: dict):
+    """Fill the returns and `_turn` of the rows whose symbol is in `own`
+    ({symbol: price frame}); every other row is left as it is."""
+    for s, odf in own.items():
+        for col, v in _own_price_stats(odf).items():
+            out.loc[out["symbol"].eq(s), col] = v
+    return out
+
+
 def _select_ipos(drive, args, exch):
     """Recent listings (IPO view): every name whose master_list listing_date is
     within --ipo-days, ranked on PURE RETURNS (1m > 3m > 6m > 12m) — no strategy
@@ -1509,8 +1542,9 @@ def _select_ipos(drive, args, exch):
 
     out = pd.DataFrame({"symbol": rec["symbol"].astype(str),
                         "_listed": rec["_ld"]})
-    # attach returns + liquidity from features; a listing with no features yet
-    # (too new to compute) is dropped rather than shown blank
+    # attach returns + liquidity from features; a listing with no features row yet
+    # (Phase 1 needs 60 bars) gets them from its own price file. Until 2026-12-23 such
+    # names were dropped, which hid every IPO for its first ~3 months.
     feats = _read_parquet(drive, _folder(drive, "features"), "latest.parquet")
     if feats.empty or "symbol" not in feats.columns:
         log("  features/latest.parquet missing — IPO view unavailable")
@@ -1525,11 +1559,19 @@ def _select_ipos(drive, args, exch):
     if tcol in feats.columns:
         out["_turn"] = out["symbol"].map(dict(zip(fsym, pd.to_numeric(
             feats[tcol], errors="coerce"))))
+        own = _bulk_parquet(
+            drive, _folder(drive, "data/ohlcv"),
+            sorted(set(out["symbol"]) - set(fsym)),
+            cache=ParquetCache(enabled=not args.no_cache),
+            what="own prices (IPOs with no features row)")
+        out = _fill_from_own_prices(out, own)
         if args.turnover > 0:
             before = len(out)
             out = out[out["_turn"].fillna(-1.0) >= args.turnover]
             log(f"  {len(out)}/{before} pass Rs{args.turnover:.0f}cr turnover floor")
-    out = out[out[[f"return_{lb}_pct" for lb in _RANK_RETURNS]].notna().any(axis=1)]
+    # too new for any return figure but priced: kept, and ranked last
+    out = out[out[[f"return_{lb}_pct" for lb in _RANK_RETURNS]].notna().any(axis=1)
+              | (out["_turn"].notna() if "_turn" in out.columns else False)]
 
     # strategy hits (shown, not used for ranking) + consensus decision
     sig = _load_signals(drive)
