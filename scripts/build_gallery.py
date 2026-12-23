@@ -2416,7 +2416,8 @@ def main():
     ap.add_argument("--max", type=int, default=0,
                     help="cap chart count (0=all; guidance mode defaults to 100)")
     ap.add_argument("--chart-ma", type=int, default=MAF.CHART_MA_N,
-                    help="hide the chart of a non-PF stock at or below its N-day EMA "
+                    help="hide the chart of a non-PF stock at or below its 10 DMA (the "
+                         "purple line) or its N-day EMA "
                          "(the blue line at 20; Phase 1 stores 10/20/50/100/200, a stock "
                          "with no row uses its own prices); 0 = show every chart. "
                          "Signals (not drops), watchlist and pat_growth pages only.")
@@ -2736,7 +2737,8 @@ def main():
     if ranked.empty:
         log("Nothing to render."); return
     # ---- chart filter (scripts/chart_ma_filter.py, user 2026-11-12 / 18): a non-PF stock
-    # keeps its chart only above its N-day EMA (the blue line); the page's table stays whole.
+    # keeps its chart only above its 10 DMA (purple) and its N-day EMA (blue); the page's
+    # table stays whole.
     # Not the PF pages (all PF), not Recent drops (names falling off the lists).
     if args.chart_ma > 0 and (args.mode in ("watchlist", "pat_growth")
                               or (args.mode == "signals" and args.view != "drops")):

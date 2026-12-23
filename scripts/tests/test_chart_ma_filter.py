@@ -1,5 +1,5 @@
 r"""
-test_chart_ma_filter.py — offline checks for the EMA20 chart filter and the 10-day SMA.
+test_chart_ma_filter.py — offline checks for the 10 DMA + EMA20 chart filter and the 10-day SMA.
 
 Plain python, no pytest (repo convention). Synthetic data only: no Drive, no network.
 
@@ -47,6 +47,7 @@ feats = pd.DataFrame({"symbol": ["UP", "FLAT", "DOWN", "PFDOWN", "BLANK", "low"]
                       "close": [100.0, 100.0, 100.0, 100.0, 100.0, 100.0],
                       "ema_20": [96.0, 100.0, 101.0, 110.0, None, 102.0],
                       "ema_10": [101.0, 99.0, 98.0, 101.0, 99.0, 99.0],
+                      "sma_10": [95.0] * 6,
                       # the OLD rule's column says the opposite for UP/DOWN: must be ignored
                       "price_vs_ma_20": [-3.2, 0.0, 1.5, -9.0, None, -2.0]})
 syms = ["UP", "FLAT", "DOWN", "PFDOWN", "BLANK", "NOFEAT", "", None, "Low"]
@@ -56,9 +57,9 @@ chk("PF unknown = nothing hidden", MAF.hidden(syms, feats, None), set())
 chk("n=0 = off", MAF.hidden(syms, feats, set(), n=0), set())
 chk("no such column, no prices = nothing", MAF.hidden(syms, feats, set(), n=50), set())
 chk("no features, no prices = nothing", MAF.hidden(syms, pd.DataFrame(), set()), set())
-chk("note", MAF.note(3), " — 3 charts hidden (below the EMA20 line, not in PF)")
+chk("note", MAF.note(3), " — 3 charts hidden (below the 10 DMA or EMA20 line, not in PF)")
 chk("no note when none hidden", MAF.note(0), "")
-chk("table tag names the line", "below EMA10" in MAF.table_tag(10), True)
+chk("table tag names the line", "below 10 DMA/EMA10" in MAF.table_tag(10), True)
 
 
 def px(closes):
@@ -69,7 +70,7 @@ def px(closes):
 falling = px(list(np.linspace(120, 100, 30)))          # last close under its EMA
 rising = px(list(np.linspace(100, 120, 30)))           # last close over its EMA
 book = {"NOFEAT": falling, "BLANK": falling, "NEWUP": rising, "SHORT": px([1.0] * 5 + [0.5] * 14),
-        "PFNEW": falling}
+        "PFNEW": falling}      # SHORT ends flat: on its 10 DMA, i.e. not above it
 asked = []
 
 
@@ -82,12 +83,30 @@ def prices(sym):
 
 got = MAF.hidden(syms + ["NEWUP", "SHORT", "BROKEN", "NOFILE", "PFNEW", "nofeat"], feats,
                  {"PFDOWN", "PFNEW"}, prices=prices)
-chk("own prices fill the gaps", got, {"FLAT", "DOWN", "LOW", "NOFEAT", "BLANK"})
+chk("own prices fill the gaps", got, {"FLAT", "DOWN", "LOW", "NOFEAT", "BLANK", "SHORT"})
 chk("own prices read only for gaps, never for PF",
     sorted(set(asked)), ["BLANK", "BROKEN", "NEWUP", "NOFEAT", "NOFILE", "SHORT", "nofeat"])
-chk("19 closes = too few, kept", MAF.ema_last(book["SHORT"]), None)
+chk("19 closes = too few for the EMA", MAF.ema_last(book["SHORT"]), None)
 chk("own prices for a missing column", MAF.hidden(["UP"], feats, set(), n=5,
                                                    prices=lambda s: falling), {"UP"})
+
+# 1b. both lines count (user 2026-12-22): close above the 10 DMA AND the EMA20
+two = pd.DataFrame({"symbol": ["BOTH", "DMA", "EMA", "TIE", "PF", "NODMA", "NOEMA"],
+                    "close": [100.0] * 7,
+                    "ema_20": [95.0, 95.0, 105.0, 95.0, 105.0, 95.0, None],
+                    "sma_10": [98.0, 102.0, 98.0, 100.0, 105.0, None, 102.0]})
+chk("both lines", MAF.hidden(two["symbol"], two, {"PF"}), {"DMA", "EMA", "TIE", "NOEMA"})
+chk("n=0 turns both lines off", MAF.hidden(two["symbol"], two, set(), n=0), set())
+chk("blank 10 DMA -> own prices", MAF.hidden(["NODMA"], two, set(), prices=lambda s: falling),
+    {"NODMA"})
+chk("blank 10 DMA, own prices above -> kept",
+    MAF.hidden(["NODMA"], two, set(), prices=lambda s: rising), set())
+young = px([1.0] * 5 + [0.5] * 9)                      # 14 closes, last under its 10 DMA
+flat_up = px([1.0] * 11 + [1.5])                       # 12 closes, last over its 10 DMA
+chk("new listing, 10-19 closes: judged on the 10 DMA only",
+    MAF.hidden(["YNG", "YUP", "TINY"], two, set(),
+               prices=lambda s: {"YNG": young, "YUP": flat_up}.get(s, px([2.0] * 8 + [1.0]))),
+    {"YNG"})
 
 # the default price source is the Drive load_features() last read
 _real = MAF.drive_prices
@@ -105,7 +124,11 @@ long["volume"] = 1000
 _, _, e20_line, _ = BG._ohlc_arrays(long, 252)
 close_, e20_ = MAF.ema_last(long)
 chk("= the blue chart line", round(e20_, 2), e20_line[-1]["value"])
+close_, d10_ = MAF.dma_last(long)
+m10_line = BG._sma_line(long, [str(x)[:10] for x in long["date"]])
+chk("= the purple chart line", round(d10_, 2), m10_line[-1]["value"])
 fx = CF.compute_features_one("T", long)
+chk("= Phase 1 sma_10", round(d10_, 6), round(fx["sma_10"], 6))
 chk("= Phase 1 ema_20", (round(e20_, 6), close_), (round(fx["ema_20"], 6), fx["close"]))
 
 # 2. row numbers survive the drop
@@ -156,14 +179,14 @@ pg = pd.DataFrame({"isin": ["I1", "I2"], "slug": ["AAA", "BBB"], "company_name":
                    "_ma_tag": ["", MAF.table_tag()]})
 t = BG._pg_table(pg)
 chk("PAT table: both rows", (">AAA</a>" in t, ">BBB</span>" in t), (True, True))
-chk("PAT table: hidden row unlinked + noted", ('href="#ch1"' in t, "below EMA20" in t),
+chk("PAT table: hidden row unlinked + noted", ('href="#ch1"' in t, "below 10 DMA/EMA20" in t),
     (False, True))
 wl = pd.DataFrame({"isin": ["I1", "I2"], "nse_symbol": ["AAA", "BBB"], "quarter": "Q2FY27",
                    "cagr_pct": [60.0, 70.0], "score_metric": "revenue",
                    "date_added": "2026-11-01", "_ma_tag": [MAF.table_tag(), ""]})
 t = BG._wl_table(wl)
 chk("guidance table: hidden row unlinked + noted",
-    ('href="#ch0"' in t, 'href="#ch1"' in t, "below EMA20" in t), (False, True, True))
+    ('href="#ch0"' in t, 'href="#ch1"' in t, "below 10 DMA/EMA20" in t), (False, True, True))
 
 # 5. the 10-day simple average in Phase 1 features
 df = bars(260)

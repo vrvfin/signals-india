@@ -185,7 +185,8 @@ F.forEach(([n,fn],k)=>{const b=document.createElement('button');b.textContent=n;
 
 def _ma_filter(top: pd.DataFrame):
     """(top without the hidden stocks, how many were hidden). A non-PF stock keeps its
-    chart only above its 20-day EMA, the blue line (scripts/chart_ma_filter.py)."""
+    chart only above its 10 DMA and its EMA20, the purple and blue lines
+    (scripts/chart_ma_filter.py)."""
     import chart_ma_filter as MAF
     import build_gallery as BG
     from _extractor_base import isin_symbol_map
@@ -227,7 +228,8 @@ def build_html(top: pd.DataFrame, as_of: str, cut: float, n_hidden: int = 0) -> 
                      "support": None if pd.isna(r.support) else r.support,
                      "last_bar": r.last_bar, "stale": bool(r.stale),
                      "boxes": r.boxes, "r": candles, "e20": e20, "e50": e50, "m10": m10})
-    shown = str(len(top)) + (f" (+{n_hidden} hidden: below the EMA20 line, not in PF)" if n_hidden else "")
+    import chart_ma_filter as MAF
+    shown = str(len(top)) + (f" (+{n_hidden} hidden: {MAF.why()}, not in PF)" if n_hidden else "")
     return (_TPL.replace("__DATE__", as_of).replace("__N__", shown)
             .replace("__CUT__", f"{cut:.0f}")
             .replace("__DATA__", json.dumps(data, separators=(",", ":"), default=str)))
