@@ -9,20 +9,24 @@ User 2026-11-18 ("i dont think this is applied consistently" -> "Yes, do that"):
 rule now uses the BLUE line drawn on every chart (EMA20), not the 20-day simple
 average, which no chart draws; and a stock Phase 1 has no row for gets its line
 worked out from its own price file.
+User 2026-12-22 ("above both lines"): the PURPLE line drawn on the daily charts (10 DMA)
+counts too, so a chart needs the close above both lines.
 
 The rule, in one place for every chart page:
   * a stock in the PF always keeps its chart;
-  * any other stock keeps its chart only if its close is ABOVE its N-day EMA (the
-    blue line) on the Phase 1 date. Phase 1's features table gives both (close,
-    ema_<N>), worked out exactly as the chart draws it: ewm(span=N, adjust=False);
-  * no features row, or a blank value -> the EMA is worked out from the stock's own
+  * any other stock keeps its chart only if its close is ABOVE BOTH its N-day EMA (the
+    blue line) and its 10-day simple average (the purple line) on the Phase 1 date.
+    Phase 1's features table gives all three (close, ema_<N>, sma_10), worked out
+    exactly as the chart draws them: ewm(span=N, adjust=False) and rolling(10).mean();
+  * no features row, or a blank value -> that line is worked out from the stock's own
     data/ohlcv/<symbol>.parquet (Phase 1 skips stocks with < 60 bars, so new listings
-    never get a row). Fewer than N closes, no price file, or a read that fails ->
-    the chart is KEPT (absent data must not hide a stock, as with the market-cap
-    floor); so does a PF list that can't be read.
+    never get a row). Each line is judged on its own: a line with too few closes (N, or
+    10), no price file, or a read that fails never hides a chart (absent data must not
+    hide a stock, as with the market-cap floor); nor does a PF list that can't be read.
 
 N is CHART_MA_N (20). Phase 1 stores ema_{10,20,50,100,200}, so another line is one
-number here, or `--chart-ma 10` on a single page.
+number here, or `--chart-ma 10` on a single page. The 10 DMA applies with any N;
+N = 0 turns the whole filter off.
 
 Only cards are dropped. Each page keeps its own summary table whole; build_gallery
 keeps the card numbers equal to the table row numbers (`_card_id`).
@@ -37,6 +41,7 @@ import os
 import pandas as pd
 
 CHART_MA_N = 20
+CHART_DMA_N = 10            # the purple line: simple average, features column sma_10
 
 # The Drive that load_features() last read from. hidden() uses it to look up a
 # missing stock's own prices, so a caller that only does
@@ -50,8 +55,8 @@ def ma_col(n: int = CHART_MA_N) -> str:
 
 
 def why(n: int = CHART_MA_N) -> str:
-    """The reason, worded the way the chart legend names the line."""
-    return f"below the EMA{int(n)} line"
+    """The reason, worded the way the chart legend names the lines."""
+    return f"below the {CHART_DMA_N} DMA or EMA{int(n)} line"
 
 
 def ema_last(odf, n: int = CHART_MA_N):
@@ -65,24 +70,42 @@ def ema_last(odf, n: int = CHART_MA_N):
     return float(c.iloc[-1]), float(c.ewm(span=int(n), adjust=False).mean().iloc[-1])
 
 
+def dma_last(odf, n: int = CHART_DMA_N):
+    """(last close, last N-day simple average) from a price frame, worked out like the
+    purple chart line; None if under N closes."""
+    if odf is None or getattr(odf, "empty", True) or not {"date", "close"} <= set(odf.columns):
+        return None
+    c = pd.to_numeric(odf.sort_values("date")["close"], errors="coerce").dropna()
+    if len(c) < int(n):
+        return None
+    return float(c.iloc[-1]), float(c.iloc[-int(n):].mean())
+
+
+def _feat_pairs(feats, col: str) -> dict:
+    """{SYMBOL: (close, <col>)} from the features table, only where both are present."""
+    if feats is None or feats.empty or not {"symbol", "close", col} <= set(feats.columns):
+        return {}
+    return {s: (c, m) for s, c, m in
+            zip(feats["symbol"].astype(str).str.strip().str.upper(),
+                pd.to_numeric(feats["close"], errors="coerce"),
+                pd.to_numeric(feats[col], errors="coerce"))
+            if pd.notna(c) and pd.notna(m)}
+
+
 def hidden(symbols, feats, pf_syms, n: int = CHART_MA_N, prices=None) -> set:
     """Upper-case symbols whose chart is hidden.
 
     symbols  iterable of symbols on the page (blank ones are ignored)
-    feats    features/latest.parquet as a DataFrame (`symbol`, `close`, `ema_<n>`)
+    feats    features/latest.parquet as a DataFrame (`symbol`, `close`, `ema_<n>`, `sma_10`)
     pf_syms  set of upper-case PF symbols, or None when the PF list is unknown
-    n        the line's length in days; 0 or less turns the filter off
+    n        the EMA line's length in days; 0 or less turns the whole filter off
     prices   callable symbol -> price DataFrame (date, close) or None, for stocks the
              features table has no value for; default = the Drive load_features read
     """
     if not n or int(n) <= 0 or pf_syms is None:
         return set()
-    col = ma_col(n)
-    val = {}
-    if feats is not None and not feats.empty and {"symbol", "close", col} <= set(feats.columns):
-        val = dict(zip(feats["symbol"].astype(str).str.strip().str.upper(),
-                       zip(pd.to_numeric(feats["close"], errors="coerce"),
-                           pd.to_numeric(feats[col], errors="coerce"))))
+    lines = [(_feat_pairs(feats, ma_col(n)), lambda odf: ema_last(odf, n)),
+             (_feat_pairs(feats, f"sma_{CHART_DMA_N}"), dma_last)]
     if prices is None and _LAST_DRIVE:
         prices = drive_prices(_LAST_DRIVE[-1])
     out = set()
@@ -90,15 +113,16 @@ def hidden(symbols, feats, pf_syms, n: int = CHART_MA_N, prices=None) -> set:
         u = str(s or "").strip().upper()
         if not u or u in ("NAN", "NONE") or u in pf_syms:
             continue
-        x = val.get(u)
-        if x is None or pd.isna(x[0]) or pd.isna(x[1]):
-            x = None
-            if prices is not None:
-                try:
-                    x = ema_last(prices(str(s).strip()), n)
-                except Exception:                     # noqa: BLE001  unreadable -> keep
-                    x = None
-        if x is not None and x[0] <= x[1]:
+        got = [val.get(u) for val, _ in lines]
+        below = any(x is not None and x[0] <= x[1] for x in got)
+        if not below and prices is not None and None in got:
+            try:
+                odf = prices(str(s).strip())
+                own = [f(odf) for x, (_, f) in zip(got, lines) if x is None]
+                below = any(x is not None and x[0] <= x[1] for x in own)
+            except Exception:                         # noqa: BLE001  unreadable -> keep
+                below = False
+        if below:
             out.add(u)
     return out
 
@@ -124,8 +148,9 @@ def note(n_hidden: int, n: int = CHART_MA_N) -> str:
 def table_tag(n: int = CHART_MA_N) -> str:
     """Grey note for a table row whose chart is hidden."""
     return (f'<span style="color:#999;font-size:10.5px;font-weight:600" '
-            f'title="no chart today: closed at or below its {int(n)}-day EMA (the blue line)">'
-            f' below EMA{int(n)}</span>')
+            f'title="no chart today: closed at or below its {CHART_DMA_N}-day average (the '
+            f'purple line) or its {int(n)}-day EMA (the blue line)">'
+            f' below {CHART_DMA_N} DMA/EMA{int(n)}</span>')
 
 
 def pf_symbols(drive, isin2sym: dict):
