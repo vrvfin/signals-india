@@ -64,6 +64,7 @@ from _extractor_base import (get_drive, get_or_create_subfolder, find_file,
                              download_bytes, save_parquet, log,
                              acquire_lock, release_lock)
 from drive_io import drive_call, ParquetCache
+from bse_http import bse_session      # BSE 403s python-requests (since ~2026-09-24)
 
 TABLE = "listing_dates.parquet"
 LEDGER = "listing_seen_ledger.parquet"      # every security ever observed
@@ -303,7 +304,10 @@ def _find_cliffs(first_bars: dict) -> set:
 # of our 760 recent listings (329/331 with the same listing date), including 226
 # we could not prove before, and contradicted none of the 171 migrations.
 NSE_PAST_ISSUES_URL = "https://www.nseindia.com/api/public-past-issues"
-NSE_IPO_TYPES = {"EQ", "BE", "SME"}      # equity; excludes DEBT, IV (InvIT), RR (REIT), N0
+# Compared upper-case. NSE renamed the main-board value from "EQ"/"BE" to "Equity" on
+# ~2026-11-07; until 2026-12-23 every main-board IPO after that went unproven.
+NSE_IPO_TYPES = {"EQ", "BE", "SME", "EQUITY"}
+NSE_NON_IPO_TYPES = {"DEBT", "IV", "INVIT", "RR", "REIT", "N0", ""}   # known, not equity
 
 
 def _nse_ipo_symbols(days: int) -> dict:
@@ -319,17 +323,34 @@ def _nse_ipo_symbols(days: int) -> dict:
                          headers={"User-Agent": UA, "Accept": "application/json",
                                   "Referer": "https://www.nseindia.com/"},
                          timeout=30)
+        if not r.ok:
+            log(f"  WARNING: NSE public-issue list returned HTTP {r.status_code}")
         rows = r.json() if r.ok else []
     except Exception as e:
         log(f"  NSE public-issue list unavailable ({type(e).__name__}) - skipped.")
         return {}
-    out = {}
-    for x in rows if isinstance(rows, list) else []:
-        listed = str(x.get("listingDate", "") or "").strip()
-        if (str(x.get("securityType", "")).strip() in NSE_IPO_TYPES
-                and listed not in ("", "-")):
-            out[str(x.get("symbol", "")).strip().upper()] = listed
+    out, unknown = _parse_nse_issues(rows)
+    if unknown:
+        log(f"  WARNING: NSE public-issue list has unknown security type(s) {unknown} "
+            f"- add them to NSE_IPO_TYPES or NSE_NON_IPO_TYPES")
+    if not out:
+        log("  WARNING: NSE public-issue list proved 0 IPOs - existing ipo labels are "
+            "kept, new listings stay unclassified until it answers")
     return out
+
+
+def _parse_nse_issues(rows) -> tuple:
+    """-> ({SYMBOL: listing date text} for equity issues, {unknown type: count})."""
+    out, unknown = {}, {}
+    for x in rows if isinstance(rows, list) else []:
+        typ = str(x.get("securityType", "") or "").strip()
+        listed = str(x.get("listingDate", "") or "").strip()
+        if typ.upper() in NSE_IPO_TYPES:
+            if listed not in ("", "-"):
+                out[str(x.get("symbol", "")).strip().upper()] = listed
+        elif typ.upper() not in NSE_NON_IPO_TYPES:
+            unknown[typ] = unknown.get(typ, 0) + 1
+    return out, unknown
 
 
 def _classify_rows(rows: pd.DataFrame, first_bars: dict, sebi_syms: set,
@@ -379,6 +400,12 @@ def _classify_rows(rows: pd.DataFrame, first_bars: dict, sebi_syms: set,
         if typ == UNCLASSIFIED and nse_ipo and sym in nse_ipo:
             typ, ev = IPO, f"NSE public-issue list (listed {nse_ipo[sym]})"
 
+        # An IPO proven on an earlier run stays one: a failed or trimmed source today
+        # is not evidence against it. (On 3, 4 and 9 Dec 2026 an empty NSE list
+        # dropped ~180 proven labels for the day.)
+        if typ == UNCLASSIFIED and str(r.get("listing_type", "") or "") == IPO:
+            typ, ev = IPO, str(r.get("type_evidence", "") or "proven on an earlier run")
+
         if typ == UNCLASSIFIED:
             bits = []
             if fb is None:
@@ -405,14 +432,24 @@ def _norm_name(s) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
+_BSE_SESSION = None
+
+
+def _bse():
+    """One browser-like session (bse_http), reused for every BSE call of the run."""
+    global _BSE_SESSION
+    if _BSE_SESSION is None:
+        _BSE_SESSION = bse_session({"Accept": "application/json, text/plain, */*",
+                                    "Referer": "https://www.bseindia.com/",
+                                    "Origin": "https://www.bseindia.com"})
+    return _BSE_SESSION
+
+
 def _fetch_bse_master() -> pd.DataFrame:
     """BSE active-equity master -> [isin, symbol, name, scrip_code]. Empty frame
     on any failure — a dead BSE must never look like a mass delisting."""
-    hdr = {"User-Agent": UA, "Accept": "application/json, text/plain, */*",
-           "Referer": "https://www.bseindia.com/",
-           "Origin": "https://www.bseindia.com"}
     try:
-        r = requests.get(BSE_MASTER_URL, headers=hdr, timeout=90)
+        r = _bse().get(BSE_MASTER_URL, timeout=90)
         r.raise_for_status()
         rows = r.json()
     except Exception as e:
@@ -439,13 +476,10 @@ def _bse_corp_actions(scrip_code: str) -> list:
     not a debut. Failure returns [] (the check simply does not fire)."""
     if not scrip_code:
         return []
-    hdr = {"User-Agent": UA, "Accept": "application/json, text/plain, */*",
-           "Referer": "https://www.bseindia.com/",
-           "Origin": "https://www.bseindia.com"}
     try:
-        r = requests.get(
+        r = _bse().get(
             f"https://api.bseindia.com/BseIndiaAPI/api/CorporateAction/w"
-            f"?scripcode={scrip_code}", headers=hdr, timeout=25)
+            f"?scripcode={scrip_code}", timeout=25)
         j = r.json() if r.ok else {}
         rows = j if isinstance(j, list) else (j.get("Table") or [])
         return [str(x.get("purpose_name", "")) for x in rows]
@@ -495,6 +529,23 @@ def _watch_verdict(symbol: str, name_norm: str, seen_sym: set, seen_name: set,
     if hits:
         reasons.append("corporate action on file: " + "; ".join(hits[:2]))
     return reasons
+
+
+def _merge_new_listings(t: pd.DataFrame, add: pd.DataFrame) -> tuple:
+    """-> (table with the new listings, how many were added).
+
+    A security (ISIN) already in the table keeps its row. `add` stamps BSE names with
+    the DETECTION day, so after a spell of failed BSE fetches (4 months to 2026-12-23)
+    every name listed meanwhile would otherwise be re-dated to today. A recycled ticker
+    is a new ISIN, so it still replaces the old company's row."""
+    known = set(t["isin"].dropna().astype(str)) - {"", "nan", "None"}
+    add = add[~add["isin"].astype(str).isin(known)]
+    if add.empty:
+        return t, 0
+    merged = (pd.concat([t[~t["symbol"].isin(add["symbol"])], add], ignore_index=True)
+                .drop_duplicates("symbol", keep="last")
+                .sort_values("symbol").reset_index(drop=True))
+    return merged, len(add)
 
 
 def _run_watch(args) -> None:
@@ -706,12 +757,12 @@ def _run_watch(args) -> None:
                 "type_evidence": "detected by exchange-master diff; "
                                  "run --classify to label it",
                 "classified_at": None} for _, r in new.iterrows()], columns=COLS)
-            merged = (pd.concat([t[~t["symbol"].isin(add["symbol"])], add],
-                                ignore_index=True)
-                        .drop_duplicates("symbol", keep="last")
-                        .sort_values("symbol").reset_index(drop=True))
-            _dc(lambda: save_parquet(_drive(), idx, TABLE, merged), label=TABLE)
-            log(f"  listing_dates += {len(add)} new listing(s)")
+            merged, n_add = _merge_new_listings(t, add)
+            if n_add:
+                _dc(lambda: save_parquet(_drive(), idx, TABLE, merged), label=TABLE)
+            log(f"  listing_dates += {n_add} new listing(s)"
+                + (f"; {len(add) - n_add} already in the table, left as they are"
+                   if len(add) > n_add else ""))
     finally:
         release_lock(_drive(), idx, LOCK_NAME)
 
