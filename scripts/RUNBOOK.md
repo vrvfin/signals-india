@@ -115,6 +115,17 @@ BSE via `fetch_bse_eod_api.py`). Usually no action needed.
   (confirms against BSE's official corporate-action record before touching anything).
 - Chart reflects the fix after the next gallery rebuild.
 
+### Phase 1 run by hand during market hours shows yesterday's prices
+**Not a bug.** Before 16:00 IST today's bar is still moving, so `ingest_ohlcv.py` leaves it
+out and the run works on the last finished session. The 16:00 IST run adds today as usual.
+
+### An NSE day has too little volume, or a close that is slightly wrong
+**Cause:** Yahoo's bar was not complete yet when it was stored.
+**Auto-fix:** every run compares the 5 newest stored sessions with Yahoo again and replaces a
+bar that now has at least 2% more volume. The run's log lists them under "Part-day bars
+replaced"; "LEFT" means it could not match the price scales and tries again on the next run.
+**Look without writing:** `python scripts/ingest_ohlcv.py --dry-run --pilot --limit 100`
+
 ### A company's quarterly numbers are stuck several quarters back
 **Symptom:** chart's quarterly table (Sales/Profit/EPS) shows an old quarter even though
 results were declared (e.g. JUSTDIAL stuck at Mar-2024).
