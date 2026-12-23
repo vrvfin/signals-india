@@ -7,7 +7,8 @@ name: Chart galleries (after Phase 1)
 #
 #   after Phase 1 ("Daily Pipeline Execution")  -> all pages
 #   after the guru screen (runs ~23:00 IST)      -> the guru page only
-#   then, after Phase 1 only, job `setups`        -> gallery_setups.html (private Drive job)
+#   then, after Phase 1 only, job `setups`        -> gallery_setups.html + the two breakout pages
+#                                                   (private Drive job)
 #
 # PRIVACY: the repo is public, so this log is public. The PF pages (holdings) are
 # built with ALL output suppressed and go to Drive only. There is NO artifact upload.
@@ -145,7 +146,8 @@ jobs:
         timeout-minutes: 45
         run: python scripts/drive_runner.py --job flows
 
-  # ---- private Drive-hosted job #2: the daily top-20 setups list + its page. Its own job
+  # ---- private Drive-hosted job #2: the daily top-20 setups list + its page and
+  # the two breakout pages. Its own job
   # (own runner + timeout: ~40 CPU-min of compute on 4 cores) AFTER `build`, so it reads
   # today's flows feed and can never delay or fail the market pages. Output hidden
   # (scripts/drive_runner.py: one status line here, the full log on Drive
@@ -190,9 +192,14 @@ jobs:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+          # free Gemini keys: the two-line reasons on Breakout today
+          FREE_POOL: ${{ secrets.FREE_POOL }}
+          BACKFILL_GEMINI_KEY: ${{ secrets.BACKFILL_GEMINI_KEY }}
         run: python scripts/drive_runner.py --job setups_top20
 
       # always: a page not built this run is marked 'failed' in the manifest, so the PC
       # builds it locally instead of showing yesterday's list as today's
-      - name: Publish the setups page to Drive
-        run: python scripts/gallery_sync.py publish --owner ci --since "$SINCE" --only gallery_setups.html
+      - name: Publish the setups and breakout pages to Drive
+        run: >-
+          python scripts/gallery_sync.py publish --owner ci --since "$SINCE"
+          --only gallery_setups.html gallery_breakout_today.html gallery_breakout_continuation.html
