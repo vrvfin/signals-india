@@ -60,7 +60,9 @@ from ingest_company_docs import (
 from _extractor_base import (
     load_portfolio_isins,          # T1-finish: portfolio-first tier
     acquire_lock, release_lock,    # T12: shared _extract.lock (Phase-2 safety)
+    load_parquet, DOC_REPORT_FILE,  # the saved annual-report summaries
 )
+from drive_io import UnreadableTable, read_failure, require_readable
 from backfill_coverage import (    # T12: window-aware derived coverage view
     build_coverage, coverage_lookup, save_coverage,
 )
@@ -342,6 +344,21 @@ def waiting_by_type(queue: pd.DataFrame, fresh_hours: float = 0) -> dict:
     return waiting["doc_type"].astype(str).value_counts().to_dict()
 
 
+def load_saved_reports(drive, index_id: str) -> dict | None:
+    """{(isin, doc_id): when it was read} for every annual report whose summary is saved
+    in doc_reports.parquet. None when that list could not be read."""
+    try:
+        df = load_parquet(drive, index_id, DOC_REPORT_FILE,
+                          ["isin", "source_doc_id", "doc_type", "processed_at"])
+    except Exception:                                # not even the lookup worked
+        return None
+    if read_failure(index_id, DOC_REPORT_FILE):
+        return None
+    df = df[df["doc_type"].astype(str) == "annual_report"]
+    return {(str(isin).strip(), str(doc_id).strip()): str(read_at) for isin, doc_id, read_at
+            in zip(df["isin"], df["source_doc_id"], df["processed_at"])}
+
+
 # --------------------------------------------------------------------------- #
 #  Main
 # --------------------------------------------------------------------------- #
@@ -466,11 +483,13 @@ def main() -> None:
     except Exception as _e:
         log(f"  WARNING: could not build coverage view ({str(_e)[:80]}) — "
             f"treating all as uncovered.")
+    # Tracker unreadable: stop before a page is opened, nothing could be recorded.
+    require_readable(index_id, "processing_queue.parquet")
 
     cap = args.max_companies or 0
     fetched = 0
     totals = {"fetched": 0, "found": 0, "new": 0, "downloaded": 0,
-              "dup": 0, "download_fail": 0, "errors": 0,
+              "dup": 0, "download_fail": 0, "errors": 0, "saved": 0,
               "skipped_covered": 0}
     # T12 Stage 0: one page-check row per (company, doc_type) actually fetched —
     # the coverage DENOMINATOR (records n_docs_found=0 too). Saved at end of run.
@@ -498,6 +517,15 @@ def main() -> None:
             budget_docs = args.target_pending - cur_pending
             log(f"  {doc_type}: {cur_pending} pending; fetch up to ~{budget_docs} "
                 f"more docs to reach target {args.target_pending}.")
+        # Annual reports already summarised are recorded, never downloaded again.
+        saved_reports = None
+        if doc_type == "annual_report":
+            saved_reports = load_saved_reports(drive, index_id)
+            if saved_reports is None:
+                log("  annual_report: the list of saved summaries could not be read — none "
+                    "fetched this run, so that none is read twice. The next run tries again.")
+                continue
+            log(f"  annual_report: {len(saved_reports)} summaries saved already.")
         added_docs = 0
         for co in companies:
             if cap and fetched >= cap:
@@ -526,13 +554,17 @@ def main() -> None:
                     symbol=sym, isin=isin, want_types={doc_type},
                     max_docs=0, since=floor, dry_run=args.dry_run,
                     drive=drive, repo_id=repo_id, index_id=index_id,
+                    saved_reports=saved_reports,
                 )
             except Exception as e:
                 log(f"  ! backfill error for {sym}: {str(e)[:100]}")
                 totals["errors"] += 1
+                # Tracker not even found by Drive: stop, rather than lose a minute of
+                # retries on every company still to come.
+                require_readable(index_id, "processing_queue.parquet")
                 continue
             totals["fetched"] += 1
-            for k in ("found", "new", "downloaded", "dup", "download_fail"):
+            for k in ("found", "new", "downloaded", "dup", "download_fail", "saved"):
                 totals[k] += int(counts.get(k, 0))
             # fill-to-target accounting: a PDF that was pulled but could not be saved
             # counts too. On 21 Dec 2026 the Drive was full, every save failed, nothing
@@ -573,8 +605,8 @@ def main() -> None:
             save_pagecheck(drive, index_id, merged)
             log(f"Page-check ledger updated (+{len(pagecheck_rows)} checks → "
                 f"{len(merged)} rows, backfill_pagecheck.parquet).")
-        except Exception as _e:
-            log(f"  WARNING: page-check ledger update failed ({str(_e)[:80]}).")
+        except (Exception, UnreadableTable) as _e:
+            log(f"  WARNING: page-check ledger update failed ({str(_e)[:120]}).")
 
     # Hand DRHP/prospectus links off to the DRHP pipeline inbox (Rule 7: NOT the
     # global queue). ipo_drhp_watch drains drhp_seeds.parquet and summarises each.
@@ -584,8 +616,8 @@ def main() -> None:
             save_seeds(drive, index_id, merged)
             log(f"DRHP seed inbox updated (+{len(drhp_seed_rows)} links → "
                 f"{len(merged)} rows, drhp_seeds.parquet).")
-        except Exception as _e:
-            log(f"  WARNING: DRHP seed write failed ({str(_e)[:80]}).")
+        except (Exception, UnreadableTable) as _e:
+            log(f"  WARNING: DRHP seed write failed ({str(_e)[:120]}).")
 
     print("-" * 60)
     print(f"Companies fetched   : {totals['fetched']}  "
@@ -593,6 +625,7 @@ def main() -> None:
     print(f"Docs found          : {totals['found']}")
     if not args.dry_run:
         print(f"Already queued (dup): {totals['dup']}")
+        print(f"Already summarised  : {totals['saved']}  (recorded as done, not downloaded)")
         print(f"New queued          : {totals['new']}")
         print(f"  PDFs downloaded   : {totals['downloaded']}")
         print(f"  download failures : {totals['download_fail']}")
