@@ -68,6 +68,11 @@ PAGES = {
     # fallback needs the private code on this PC
     "gallery_setups.html":             {"sets": ["all"], "late": True,
                                         "cmd": ["guru/build_setups_gallery.py", "--from-drive"]},
+    # same private job; the builder refuses to run on inputs older than the Drive prices
+    "gallery_breakout_today.html":     {"sets": ["all"], "late": True,
+                                        "cmd": ["guru/breakouts/build_pages.py"]},
+    "gallery_breakout_continuation.html": {"sets": ["all"], "late": True,
+                                        "cmd": ["guru/breakouts/build_pages.py"]},
     "gallery_new_today.html":          {"sets": ["all"], "cmd": BG + ["--view", "new"] + MCAP},
     "gallery_tracker.html":            {"sets": ["all", "pf"], "cmd": ["scripts/build_tracker_html.py"]},
     "gallery_darvas.html":             {"sets": ["all"], "drive": ("_daily", "darvas_gallery.html"),
