@@ -405,6 +405,7 @@ class Cards:
         self.ann_by = self._group(ann)
         self.research = research if research is not None else _EMPTY
         self.news = news or {}                     # symbol.upper() -> news text
+        self.targets = None                        # price_targets.Targets, read on first use
         self.name_by = {}
         if not grades.empty and {"symbol", "company_name"} <= set(grades.columns):
             for _, r in grades.iterrows():
@@ -782,6 +783,20 @@ class Cards:
                 f'{_fresh_badge(newest)}📰 <b style="font-size:13px;color:#00695c">News</b>{cnt}'
                 + "".join(lines) + "</div>")
 
+    def targets_card(self, sym, odf=None):
+        """Broker price targets from the daily research (price_targets.py). Loaded here,
+        not passed in, so every page that draws these cards shows them. "" when the stock
+        has none or the table cannot be read; a page that never used Drive stays offline."""
+        if self.targets is None:
+            import price_targets as PT
+            local = os.environ.get("PRICE_TARGETS_FILE")      # preview a table before upload
+            self.targets = (
+                PT.Targets.from_drive(lambda: pd.read_parquet(local)) if local
+                else PT.Targets(None) if _DRIVE is None
+                else PT.Targets.from_drive(lambda: _read_parquet(
+                    _DRIVE, _folder(_DRIVE, "company_repo/_index"), PT.TABLE)))
+        return self.targets.card(sym, odf)
+
     def research_card(self, sym, name, isin="", days=45, max_items=3):
         """Recent research (research_index) mentioning this company — same matching
         as daily_brief.company_research (isins/companies blob; no symbol column)."""
@@ -1106,6 +1121,13 @@ function mk(id){
   vl.priceScale().applyOptions({scaleMargins:{top:0,bottom:0}});
   vl.setData([{time:M.t,value:1}]);
  }
+ // Price targets page only: a line series (not a price line) so the axis stretches to show it
+ const T=(D[id]||{}).tg;
+ if(T){
+  const tl=ch.addLineSeries({color:'#283593',lineWidth:2,lineStyle:2,priceLineVisible:false,lastValueVisible:true});
+  tl.setData(T.t<T.e?[{time:T.t,value:T.p},{time:T.e,value:T.p}]:[{time:T.e,value:T.p}]);
+  cs.setMarkers([{time:T.t,position:'belowBar',color:'#283593',shape:'arrowUp',text:T.x}]);
+ }
  ch.timeScale().fitContent();
 }
 const io=new IntersectionObserver((es)=>{es.forEach(e=>{if(e.isIntersecting)mk(e.target.id.slice(2));});},{rootMargin:'300px'});
@@ -1205,7 +1227,8 @@ def _updated_banner(meta, annot_html):
 
 
 def build_html(ranked, omap, cards: Cards, mcap_map, days, title="📊 Signals gallery",
-               annot=None, resample=None, prelude="", failed_syms=None, marks=None):
+               annot=None, resample=None, prelude="", failed_syms=None, marks=None,
+               target_lines=None):
     """`prelude` is optional page furniture rendered ABOVE the card grid (the
     watchlist summary table uses it). It defaults to "" and the placeholder sits
     flush against <div class="grid">, so every existing caller emits a
@@ -1218,7 +1241,10 @@ def build_html(ranked, omap, cards: Cards, mcap_map, days, title="📊 Signals g
     `marks` is an optional {symbol: {"t": "YYYY-MM-DD", "p": price, "x": label}}
     drawing ONE event line on that symbol's chart — a full-height vertical rule,
     a ▼ marker and a dashed price line. build_sold_gallery.py passes the sell
-    date; every other caller passes nothing and the chart JS skips the block."""
+    date; every other caller passes nothing and the chart JS skips the block.
+
+    `target_lines` is an optional {symbol: {"t": date given, "p": target, "x": label}}
+    for the Price targets page: a dashed line at the target from the day it was given."""
     annot = annot or {}
     failed_syms = failed_syms or set()
     marks = marks or {}
@@ -1276,6 +1302,7 @@ def build_html(ranked, omap, cards: Cards, mcap_map, days, title="📊 Signals g
             f'<div class="row">{cards.mcap(s, mcap_map)}{cards.grades_strip(s)}</div>',
             cards.quarterly(s), cards.growth_blob(s), cards.guidance_panel(s),
             cards.llm_summary(s), cards.news_card(s, nmj),
+            cards.targets_card(s, omap.get(s)),
             cards.research_card(s, nmj),
         ] if x)
         meta, upd_cls = _updated_banner(meta, annot.get(s.upper(), ""))
@@ -1306,6 +1333,11 @@ def build_html(ranked, omap, cards: Cards, mcap_map, days, title="📊 Signals g
             if _bars:
                 data[str(cid)]["mk"] = {"t": _bars[-1], "x": _mk.get("x", ""),
                                       "p": _mk.get("p")}
+        _tg = (target_lines or {}).get(s)
+        if _tg:
+            _bars = [x["time"] for x in c if x["time"] <= _tg["t"]] or [c[0]["time"]]
+            data[str(cid)]["tg"] = {"t": _bars[-1], "e": c[-1]["time"], "p": _tg["p"],
+                                    "x": _tg["x"]}
         # Per-chart legend — the page-level note scrolls away on a long gallery,
         # so each chart says what its two lines are.
         legend = ('<div style="font-size:10.5px;color:#777;margin:2px 0 0">'
@@ -2421,14 +2453,16 @@ def _pg_annot(pg) -> dict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["signals", "pf", "guidance", "watchlist",
-                                       "pat_growth"],
+                                       "pat_growth", "targets"],
                     default="signals",
                     help="signals=ranked signal gallery; pf=portfolio holdings; "
                          "guidance=top companies by implied guidance CAGR; "
                          "watchlist=the running >50%%-CAGR guidance watchlist "
                          "(needs build_guidance_watchlist.py first), newest "
                          "idea first; pat_growth=latest-quarter PAT above 50%% "
-                         "YoY and up QoQ, most recently reported first.")
+                         "YoY and up QoQ, most recently reported first; "
+                         "targets=the 200 stocks with the newest broker price "
+                         "targets, most still to go first.")
     ap.add_argument("--quarter", default="auto",
                     help="watchlist + pat_growth modes: which quarter to show "
                          "(default auto = the newest present in the table)")
@@ -2537,6 +2571,7 @@ def main():
         log(f"  market cap: {n:,} names from the daily share-count x close file")
 
     title, annot, prelude = "📊 Signals gallery", {}, ""
+    target_lines = None
     out_default = "gallery.html"
 
     # Meta-line inputs (52wH, returns+ranks, tenure) — used by signals AND pf modes
@@ -2726,6 +2761,23 @@ def main():
         n_nosym = int((pg["symbol"] == "").sum())
         log(f"  {len(pg)} names for {q} ({n_nosym} with no symbol, shown name-only)")
 
+    elif args.mode == "targets":
+        import price_targets as PT
+        out_default = "gallery_price_targets.html"
+        local = os.environ.get("PRICE_TARGETS_FILE")
+        tbl = pd.read_parquet(local) if local else _read_parquet(drive, idx, PT.TABLE)
+        if tbl.empty:
+            log("No price_targets.parquet — run price_targets.py first."); return
+        cand = PT.recent_stocks(tbl)
+        t_omap = _bulk_parquet(drive, _folder(drive, "data/ohlcv"), cand, cache=cache,
+                               what="target prices", max_missing_pct=args.max_missing_pct)
+        ranked, target_lines, prelude, note = PT.page(tbl, t_omap, args.max or PT.PAGE_STOCKS)
+        if ranked.empty:
+            log("No recent price targets."); return
+        annot = _build_meta_annot(ranked, feats_g, mem, opens_df)
+        title = "🎯 PRICE TARGETS — " + note
+        log(f"  {note}")
+
     else:  # signals
         if args.view == "drops":
             title, out_default = "📉 Recent drops (7d)", "gallery_drops.html"
@@ -2834,7 +2886,8 @@ def main():
     log("assembling HTML…")
     html = build_html(ranked, omap, cards, mcap_map, args.timeframe_days,
                       title=title, annot=annot, resample=resample,
-                      prelude=prelude, failed_syms=ohlcv_failed)
+                      prelude=prelude, failed_syms=ohlcv_failed,
+                      target_lines=target_lines)
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(html)
     log(f"wrote {out_path}  ({len(html) / 1e6:.1f} MB, {len(syms)} charts)")

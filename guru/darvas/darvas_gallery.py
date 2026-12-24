@@ -134,7 +134,7 @@ D.forEach((s,i)=>{
   ${s.resistance!=null?`<span>resistance &#8377;${s.resistance}</span>`:''}
   ${s.support!=null?`<span>support &#8377;${s.support}</span>`:''}
   ${s.stale?`<span class="bad">last bar ${s.last_bar}</span>`:''}
-  <a href="https://www.tradingview.com/chart/?symbol=NSE:${s.symbol}" target="_blank" style="font-size:11px">TV&#8599;</a></div>
+  <a href="https://www.tradingview.com/chart/?symbol=NSE:${s.symbol}" target="_blank" style="font-size:11px">TV&#8599;</a></div>${s.tg||''}
   <div class="wrap"><div class="chart" id="c${i}"></div><div class="ov" id="o${i}"></div></div>`;
   grid.appendChild(c);
 });
@@ -200,7 +200,18 @@ def _ma_filter(top: pd.DataFrame):
     return top[keep].reset_index(drop=True), len(hide)
 
 
-def build_html(top: pd.DataFrame, as_of: str, cut: float, n_hidden: int = 0) -> str:
+def _targets():
+    """Broker price targets (scripts/price_targets.py); none when Drive or the table is missing."""
+    import build_gallery as BG
+    import price_targets as PT
+
+    def read():
+        d = BG._drive()
+        return BG._read_parquet(d, BG._folder(d, "company_repo/_index"), PT.TABLE)
+    return PT.Targets.from_drive(read)
+
+
+def build_html(top: pd.DataFrame, as_of: str, cut: float, n_hidden: int = 0, targets=None) -> str:
     data = []
     for r in top.itertuples(index=False):
         df = pd.read_parquet(os.path.join(LIVE, f"{r.symbol}.parquet"))
@@ -227,6 +238,7 @@ def build_html(top: pd.DataFrame, as_of: str, cut: float, n_hidden: int = 0) -> 
                      "resistance": None if pd.isna(r.resistance) else r.resistance,
                      "support": None if pd.isna(r.support) else r.support,
                      "last_bar": r.last_bar, "stale": bool(r.stale),
+                     "tg": targets.card(r.symbol, df) if targets else "",
                      "boxes": r.boxes, "r": candles, "e20": e20, "e50": e50, "m10": m10})
     import chart_ma_filter as MAF
     shown = str(len(top)) + (f" (+{n_hidden} hidden: {MAF.why()}, not in PF)" if n_hidden else "")
@@ -299,9 +311,11 @@ def main():
                "support"]].head(20).to_string(index=False))
 
     n_hidden = 0
+    targets = None
     if not a.dry_run:                          # dry run = no Drive at all
         top, n_hidden = _ma_filter(top)
-    html = build_html(top, as_of, cut, n_hidden)
+        targets = _targets()
+    html = build_html(top, as_of, cut, n_hidden, targets)
     out = os.path.join(HERE, OUT_NAME)
     with open(out, "w", encoding="utf-8") as fh:
         fh.write(html)
