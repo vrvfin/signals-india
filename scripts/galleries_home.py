@@ -70,6 +70,7 @@ MENU = [
     ("Market", "gallery_zanger.html", "Zanger patterns"),
     ("Market", "gallery_guidance_watchlist.html", "Guidance watchlist"),
     ("Market", "gallery_pat_growth.html", "PAT growth (latest quarter)"),
+    ("Market", "gallery_price_targets.html", "Price targets"),
     ("Market", "gallery_tracker.html", "Decision tracker"),
     ("Portfolio", "gallery_pf.html", "PF daily"),
     ("Portfolio", "gallery_pf_weekly.html", "PF weekly"),
@@ -133,7 +134,8 @@ def latest_run(man):
     became charts (the guru-only re-render later in the evening does not count)."""
     ts = [_utc(v.get("built_at_utc")) for p, v in man.get("pages", {}).items()
           if v.get("status") == "ok" and v.get("builder", "ci") == "ci"
-          and p != "gallery_guru.html" and v.get("built_at_utc")]
+          # both are rebuilt later at night on their own: not proof of a market run
+          and p not in ("gallery_guru.html", "gallery_price_targets.html") and v.get("built_at_utc")]
     return max(ts) if ts else None
 
 

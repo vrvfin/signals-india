@@ -86,6 +86,10 @@ jobs:
         if: env.GURU_ONLY != 'true'
         continue-on-error: true
         run: python scripts/build_gallery.py --mode pat_growth --min-mcap 150 --no-open
+      - name: Price targets
+        if: env.GURU_ONLY != 'true'
+        continue-on-error: true
+        run: python scripts/build_gallery.py --mode targets --no-open
       - name: New today
         if: env.GURU_ONLY != 'true'
         continue-on-error: true
