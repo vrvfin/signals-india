@@ -51,6 +51,8 @@ DRIVE_QUEUE       = "company_repo/_index/deep_dive_queue.parquet"
 from _md_utils import fix_markdown_for_obsidian               # Obsidian table fixer
 # shared BucketPool engine over the dedicated daily keys (same as the summariser)
 from daily_research_summary import build_daily_pool
+from drive_io import drive_call                              # shared Drive retry
+from gemini_pool import AllBucketsExhausted
 
 
 def open_in_obsidian(path: Path) -> None:
@@ -76,6 +78,24 @@ def _drive_service():
             raise RuntimeError("Set GDRIVE_OAUTH_TOKEN_JSON or GDRIVE_OAUTH_TOKEN_PATH")
         creds = Credentials.from_authorized_user_file(token_path)
     return build("drive", "v3", credentials=creds, cache_discovery=False)
+
+RATE_WAIT_S = 70                    # Drive's per-minute limit clears within about 70 s
+
+
+def _drive_retry(fn, label: str = "", tries: int = 4):
+    """drive_call() plus the one 403 it does not retry: Drive's per-minute limit, which the CI
+    jobs share (24 Dec 2026: one such 403 ended the whole nightly loop)."""
+    for i in range(tries):
+        try:
+            return drive_call(fn, label=label)
+        except Exception as e:
+            busy = (getattr(getattr(e, "resp", None), "status", None) in (403, "403")
+                    and re.search(r"rateLimitExceeded|per minute", str(e), re.I))
+            if not busy or i == tries - 1:
+                raise
+            print(f"   Drive per-minute limit — waiting {RATE_WAIT_S}s ({i + 1}/{tries - 1})")
+            time.sleep(RATE_WAIT_S)
+
 
 def _folder_id(svc, path: str, root: str, create=False) -> str | None:
     parent = root
@@ -168,6 +188,63 @@ def daily_since(now: dt.datetime | None = None) -> dt.datetime:
         return today                       # no state yet: today only
 
 
+def load_state() -> dict:
+    try:
+        st = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        return st if isinstance(st, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_state(st: dict) -> None:
+    tmp = STATE_PATH.with_suffix(".tmp")          # never leave a half-written state behind
+    tmp.write_text(json.dumps(st), encoding="utf-8")
+    os.replace(tmp, STATE_PATH)
+
+
+def run_all_new(isins_for, synth, now: dt.datetime | None = None, dry_run: bool = False) -> tuple[list[Path], int]:
+    """The daily loop -> (files written, companies left over). Progress is saved after EACH
+    company (24 Dec 2026: three runs in a row lost everything to one late failure), so a run
+    that stops is continued by the next one instead of repeated.
+
+    isins_for(since) -> companies with documents processed after `since`;
+    synth(isin, since) -> output path or None."""
+    run_start = now or dt.datetime.now()
+    since, state = daily_since(run_start), load_state()
+    done = {k: v for k, v in (state.get("done") or {}).items() if dt.datetime.fromisoformat(v) > since}
+    todo = []
+    for isin in isins_for(since):
+        after = dt.datetime.fromisoformat(done[isin]) if isin in done else since
+        if isin not in done or isin in isins_for(after):          # finished already, unless newer documents came
+            todo.append((isin, after))
+    print(f"--all-new: documents processed since {since:%d %b %Y %H:%M} -> {len(todo)} ISIN(s) to do, "
+          f"{len(done)} already done by a stopped run: {[i for i, _ in todo]}")
+    if dry_run:
+        return [], len(todo)
+    created, failed, left = [], [], 0
+    for n, (isin, after) in enumerate(todo):
+        try:
+            out = synth(isin, after)
+        except AllBucketsExhausted as e:
+            left = len(todo) - n
+            print(f"STOPPED: Gemini has no quota left ({e}); {left} company(ies) wait for the next run.")
+            break
+        except Exception as e:                                     # one company never ends the loop
+            failed.append(isin)
+            print(f"  FAILED [{isin}] {type(e).__name__}: {str(e)[:300]} — tried again next run")
+            continue
+        if out and out.exists():
+            created.append(out)
+        done[isin] = run_start.isoformat(timespec="seconds")
+        save_state({**state, "covered_until": state.get("covered_until", since.isoformat()), "done": done})
+    left += len(failed)
+    if not left:                                                   # everything covered: start clean
+        save_state({"covered_until": run_start.isoformat(timespec="seconds"),
+                    "isins": len(todo), "written": len(created)})
+    print(f"Daily synthesis: {len(created)} written, {len(failed)} failed, {left} left for the next run.")
+    return created, left
+
+
 def isins_since(since: dt.datetime) -> list[str]:
     """Companies of every document processed after `since` — from the research index and
     company mentions themselves, not only the last run's new_isins_latest.json."""
@@ -253,8 +330,8 @@ def upload_synthesis(svc, root: str, isin: str, slug_label: str,
     content = (header + body).encode("utf-8")
     dated_path  = f"{DRIVE_COMPANY_DIR}/{isin}/synthesis_{slug_label}_{stamp}.md"
     latest_path = f"{DRIVE_COMPANY_DIR}/{isin}/synthesis_latest.md"
-    _drive_upload(svc, dated_path,  root, content, "text/markdown")
-    _drive_upload(svc, latest_path, root, content, "text/markdown")
+    for path in (dated_path, latest_path):
+        _drive_retry(lambda p=path: _drive_upload(svc, p, root, content, "text/markdown"), isin)
     print(f"   Drive: uploaded synthesis_latest.md and {dated_path.split('/')[-1]} -> {isin}/")
 
 
@@ -365,7 +442,11 @@ def main():
                     help=f"Local save directory (default: {DEFAULT_OUTDIR})")
     ap.add_argument("--no-open", action="store_true",
                     help="Do not open synthesis files in a browser (used for batch runs)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="With --all-new: list the companies that would be written, change nothing")
     args = ap.parse_args()
+    if args.dry_run and not args.all_new:
+        ap.error("--dry-run works with --all-new")
 
     if not args.query and not args.doc_type and not args.all_new:
         ap.print_help(); sys.exit(1)
@@ -373,37 +454,29 @@ def main():
     # Load env for Drive if needed
     svc  = None
     root = os.environ.get("GDRIVE_FOLDER_ID", "")
-    if (args.upload or args.queue) and root:
+    if (args.upload or args.queue) and root and not args.dry_run:
         try:
             svc = _drive_service()
         except Exception as e:
             print(f"WARN: Drive init failed ({e}) — upload/queue will be skipped.")
 
-    pool   = build_daily_pool()
+    pool   = None if args.dry_run else build_daily_pool()
     outdir = Path(args.outdir)
 
     if args.all_new:
         # Daily run = NEW research only (user 2026-10-03): documents processed since
         # daily_since(), companies taken from the index itself (gap 2).
-        run_start = dt.datetime.now()
-        since = daily_since(run_start)
-        new_isins = isins_since(since)
-        print(f"--all-new: documents processed since {since:%d %b %Y %H:%M} -> "
-              f"{len(new_isins)} ISIN(s): {new_isins}")
-        created = []
-        for isin in new_isins:
-            _, outpath = run_synthesis(isin, None, pool, outdir, args.upload, args.queue, svc, root,
-                                       since=since)
-            if outpath and outpath.exists():
-                created.append(outpath)
-        # Only now: an interrupted loop leaves the old state, so the next run redoes it all.
-        STATE_PATH.write_text(json.dumps({"covered_until": run_start.isoformat(timespec="seconds"),
-                                          "isins": len(new_isins), "written": len(created)}),
-                              encoding="utf-8")
+        created, left = run_all_new(
+            isins_since,
+            lambda isin, since: run_synthesis(isin, None, pool, outdir, args.upload, args.queue,
+                                              svc, root, since=since)[1],
+            dry_run=args.dry_run)
         # open each synthesis file in Obsidian (same as other bat outputs)
         if created and not args.no_open:
             for p in created:
                 open_in_obsidian(p)
+        if left and not args.dry_run:
+            sys.exit(2)                    # the log's exit code shows the run was not complete
         return
 
     # Single query
