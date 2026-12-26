@@ -550,6 +550,20 @@ def prove(a: dict, pages: dict[int, str], it: dict | None = None, mt=None) -> st
     label = bool(re.search("(?:" + TARGET.pattern[4:] + r")[^\d]{0,30}" + _num_rx(v).pattern, said, re.I))
     pair = next((x for x in _PAIR.finditer(said) if v in (float(x[1]), float(x[2])) and float(x[1]) != float(x[2])), None)
     old = it["old_target"] if it is not None else None
+    # four wrong changes of the first nightly run, 26 Dec 2026
+    if pair and named:
+        gap = re.findall(r"[A-Za-z]{2,}", said[max([e for e in named if e <= pair.start()], default=pair.start()):pair.start()])
+        own = {w.lower() for w in re.findall(r"[A-Za-z]{2,}", it["company"] if it is not None else who)} | {"in", "ltd", "limited", "the", "of", "and"}
+        if [w for w in gap if w.lower() not in own]:          # "EMS Avalon Technologies Hold": EMS is the heading
+            return f"other words stand between {who!r} and the rating: give the full name printed in that row in printed_as"
+    if all(w in STOP or len(w) < 3 for w in re.findall(r"[a-z]+", who.lower())):      # "Canara HSBC | Life Insurance Buy"
+        page_text = nums(flat(text))
+        if re.search(r"[A-Za-z]{2,}\s$", page_text[:max(0, page_text.find(said))][-30:]) and said.lower().startswith(who.lower()):
+            return "the quote starts in the middle of a name: copy the row from its first word"
+    if it is not None and not it.get("isin") and re.search(r"(?i)\bSOTP|sum[- ]of[- ]the[- ]parts", said):       # "Iveco at 4x ... SOTP-based TP" = the parent's target
+        return "this is the target of the parent company that the sum of parts belongs to"
+    if pair and not label and old and v != old and old in (float(pair[1]), float(pair[2])) and _pair_target(pair, said, {}, 0) != v:
+        return "both numbers are in the row and no upside column proves the saved one wrong: this may be the current price"      # Marksans BUY 333 575
     if pair and not label:
         which = _pair_target(pair, said, pages, page)
         if which is None and v != old:
