@@ -132,6 +132,20 @@ check("a heading that lists companies gets no target", V.own_row(item("City Gas 
 check("the bank itself does", V.own_row(dict(item("Kotak Mahindra Bank Limited", "KOTAKBANK", None), isin="X"), P10)[0] == 453)
 
 
+P11 = {1: "Technical calls Reco CMP Target Support MARKSANS BUY 333 575 (314-299) TP CMP" + pad,
+       2: "target price CMP TP Canara HSBC Life Insurance Buy 152 200 31 Star Health Buy 500 600 20" + pad,
+       3: "Valuation Guide CMP TP EMS Avalon Technologies Hold 1,631 1,213 (26) Kaynes Buy 100 120 20" + pad,
+       4: "Valuation: We value India CV business at 11x EV/EBITDA and Iveco at 4x EV-EBIT, implying SOTP-based TP of INR402." + pad}
+li = lambda c, y, old=None: dict(item(c, y, old), isin="X")
+pr = lambda who, t, q, pg, it: V.prove(A(who, t, q, pg), P11, it)
+check("Marksans: the saved target is not swapped for the price", pr("MARKSANS", 333, "MARKSANS BUY 333 575", 1, li("Marksans Pharma Limited", "MARKSANS", 575.0)) != "")
+check("LIC: a row cut in the middle of a name is refused", pr("Life Insurance", 200, "Life Insurance Buy 152 200 31", 2, li("Life Insurance Corporation Of India", "LICI")) != "")
+check("EMS: a sector heading is not the company", pr("EMS", 1213, "EMS Avalon Technologies Hold 1,631 1,213 (26)", 3, li("EMS Limited", "EMSLIMITED")) != "")
+check("Iveco: a part of the business does not get the parent's target", pr("Iveco", 402, "Iveco at 4x EV-EBIT, implying SOTP-based TP of INR402", 4, item("IVECO", "", None)) != "")
+check("the right companies still get theirs", pr("Canara HSBC Life Insurance", 200, "Canara HSBC Life Insurance Buy 152 200 31", 2, li("Canara HSBC Life Insurance Company Limited", "CANHLIFE")) == ""
+      and pr("Avalon Technologies", 1213, "Avalon Technologies Hold 1,631 1,213 (26)", 3, li("Avalon Technologies Limited", "AVALON")) == "")
+
+
 class Slow(V.Gemini):
     def __init__(self): self._pause = 0.0
     def _embed(self, *a): V.time.sleep(5)
