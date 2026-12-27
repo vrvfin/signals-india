@@ -247,6 +247,19 @@ def table_target(rx, pages: dict[int, str]) -> tuple[float, int] | None:
     return None
 
 
+def tail_of(before: str, name: str, isin: str, mt) -> str:
+    """The other listed company whose longer name ends in this one, judged by the words printed just
+    before it: "City" + "Union Bank" is City Union Bank, not Union Bank of India. "" when there is none."""
+    if mt is None or not name:
+        return ""
+    w = re.search(r"((?:[A-Za-z&.'-]+\s+){0,3})$", before)[1].split()
+    for n in range(1, len(w) + 1):
+        hit = mt.by_name(" ".join(w[-n:] + [name]))
+        if hit and hit != isin:
+            return mt.cos.label.get(hit, hit)
+    return ""
+
+
 def own_row(it: dict, pages: dict[int, str], mt=None) -> tuple[float, int, str] | None:
     """The self-proving valuation row of this very company, with nothing but its name before the rating,
     and no different target printed elsewhere: (target, page, the row)."""
@@ -259,6 +272,8 @@ def own_row(it: dict, pages: dict[int, str], mt=None) -> tuple[float, int, str] 
                 continue
             if not same_company(t[near[-1].start():m.start()].strip(), it["company"], it["isin"], it.get("_symbol", ""), mt):
                 continue                                      # "Kotak Mahindra Bank" is not Kotak Mahindra Life
+            if tail_of(t[:near[-1].start()], t[near[-1].start():m.start()].strip(), it["isin"], mt):
+                continue                                      # nor is "City Union Bank" Union Bank of India
             v = _pair_target(re.match(_PAIR, t[m.start():]), t[m.start():m.end() + 1], {}, 0)
             if v and not other_value(it["company"], it.get("_symbol", ""), v, pages):
                 return v, p, t[near[-1].start():m.end()]
@@ -560,6 +575,11 @@ def prove(a: dict, pages: dict[int, str], it: dict | None = None, mt=None) -> st
         page_text = nums(flat(text))
         if re.search(r"[A-Za-z]{2,}\s$", page_text[:max(0, page_text.find(said))][-30:]) and said.lower().startswith(who.lower()):
             return "the quote starts in the middle of a name: copy the row from its first word"
+    if it is not None and it.get("isin") and said.lower().startswith(nums(who).lower()):
+        page_text, row = nums(flat(text)), r"[\s|*]*".join(re.escape(c) for c in re.sub(r"[\s|*]+", "", said))
+        longer = [tail_of(page_text[:x.start()], who, it["isin"], mt) for x in re.finditer(row, page_text, re.I)]
+        if longer and all(longer):                            # "City | Union Bank Buy 249 305 23"
+            return f"that row belongs to {longer[0]}: find the row of {it['company']} itself"
     if it is not None and not it.get("isin") and re.search(r"(?i)\bSOTP|sum[- ]of[- ]the[- ]parts", said):       # "Iveco at 4x ... SOTP-based TP" = the parent's target
         return "this is the target of the parent company that the sum of parts belongs to"
     if pair and not label and old and v != old and old in (float(pair[1]), float(pair[2])) and _pair_target(pair, said, {}, 0) != v:
