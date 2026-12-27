@@ -146,6 +146,20 @@ check("the right companies still get theirs", pr("Canara HSBC Life Insurance", 2
       and pr("Avalon Technologies", 1213, "Avalon Technologies Hold 1,631 1,213 (26)", 3, li("Avalon Technologies Limited", "AVALON")) == "")
 
 
+uni = pd.DataFrame([dict(isin=i, name=n, nse_symbol=y, bse_symbol="", bse_code="") for i, n, y in (
+    ("INE692A01016", "Union Bank of India", "UNIONBANK"), ("INE491A01021", "City Union Bank Limited", "CUB"), ("INE238A01034", "Axis Bank Limited", "AXISBANK"))])
+MT = V.T.Matcher(uni)
+P12 = {1: "Valuation Guide Reco CMP TP Return Private Banks Axis Bank Buy 1,285 1,535 19 City Union Bank Buy 249 305 23 Union Bank of India Buy 161 215 34" + pad,
+       2: "Valuation Guide Reco CMP TP Return City Union Bank Buy 249 305 23" + pad}
+ub, cub, ax = (dict(item(n, y, None), isin=i) for i, n, y in uni[["isin", "name", "nse_symbol"]].itertuples(index=False))
+bank = lambda who, t, q, pg, it: V.prove(A(who, t, q, pg), P12, it, MT)
+check("Union Bank: City Union Bank's row is refused", "City Union Bank" in bank("Union Bank", 305, "Union Bank Buy 249 305 23", 2, ub), bank("Union Bank", 305, "Union Bank Buy 249 305 23", 2, ub))
+check("Union Bank: its own row further down is the one used", (V.own_row(ub, P12, MT) or [0])[0] == 215, V.own_row(ub, P12, MT))
+check("Union Bank: no row of its own, no target", V.own_row(ub, {2: P12[2]}, MT) is None, V.own_row(ub, {2: P12[2]}, MT))
+check("City Union Bank and Axis (under a heading) still get theirs", bank("City Union Bank", 305, "City Union Bank Buy 249 305 23", 2, cub) == "" and V.own_row(cub, P12, MT)[0] == 305
+      and bank("Axis Bank", 1535, "Axis Bank Buy 1,285 1,535 19", 1, ax) == "" and V.own_row(ax, P12, MT)[0] == 1535)
+
+
 class Slow(V.Gemini):
     def __init__(self): self._pause = 0.0
     def _embed(self, *a): V.time.sleep(5)
