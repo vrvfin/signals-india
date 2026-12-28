@@ -42,6 +42,7 @@ from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 # T12: shared _extract.lock so this Stage-A ingester's queue write can never race a
 # backfill fetch's queue write (both rewrite processing_queue.parquet wholesale).
 from _extractor_base import acquire_lock, release_lock, load_portfolio_isins
+from drive_io import read_table, require_readable
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 _LOCK_NAME = "_extract.lock"
@@ -364,21 +365,17 @@ QUEUE_COLS = ["doc_id", "key", "isin", "symbol", "company_name", "doc_type",
 
 
 def load_queue(drive, index_id) -> pd.DataFrame:
-    fid = find_file(drive, index_id, "processing_queue.parquet")
-    if not fid:
+    df = read_table(drive, index_id, "processing_queue.parquet", find_file, download_bytes)
+    if df is None:
         return pd.DataFrame(columns=QUEUE_COLS)
-    try:
-        df = pd.read_parquet(io.BytesIO(download_bytes(drive, fid)))
-        for c in QUEUE_COLS:
-            if c not in df.columns:
-                df[c] = None
-        return df
-    except Exception as e:
-        log(f"  WARNING: could not read existing queue ({str(e)[:80]}) — fresh.")
-        return pd.DataFrame(columns=QUEUE_COLS)
+    for c in QUEUE_COLS:
+        if c not in df.columns:
+            df[c] = None
+    return df
 
 
 def save_queue(drive, index_id, df):
+    require_readable(index_id, "processing_queue.parquet")
     buf = io.BytesIO()
     df.to_parquet(buf, index=False)
     buf.seek(0)
@@ -438,6 +435,8 @@ def main() -> None:
     atexit.register(release_lock, drive, index_id, _LOCK_NAME)
 
     queue = load_queue(drive, index_id)
+    # Without the tracker every document looks new, and none could be recorded.
+    require_readable(index_id, "processing_queue.parquet")
     # Dedup key: (doc_id, announcement_date) — not just doc_id.
     # Same URL reappearing on a different date (e.g. MP3 on day 1, PDF on day 2)
     # is treated as a new document and processed independently.

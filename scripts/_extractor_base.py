@@ -35,6 +35,8 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 
+from drive_io import UnreadableTable, read_table, require_readable
+
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 
 
@@ -437,8 +439,8 @@ def save_doc_report(drive, index_id: str, row: dict, report_md: str) -> None:
             "chars": len(md),
             "processed_at": datetime.now().isoformat(timespec="seconds"),
         }])
-    except Exception as e:
-        log(f"  NOTE: doc_reports write skipped ({str(e)[:70]})")
+    except (Exception, UnreadableTable) as e:
+        log(f"  NOTE: doc_reports write skipped ({str(e)[:120]})")
 
 
 def load_doc_report(drive, index_id: str, doc_id: str) -> str:
@@ -475,21 +477,17 @@ def mark_queue_error(queue, idx, reason: str, status: str = "error") -> None:
 
 
 def load_queue(drive, index_id: str) -> pd.DataFrame:
-    fid = find_file(drive, index_id, "processing_queue.parquet")
-    if not fid:
+    df = read_table(drive, index_id, "processing_queue.parquet", find_file, download_bytes)
+    if df is None:
         return pd.DataFrame(columns=QUEUE_COLS)
-    try:
-        df = pd.read_parquet(io.BytesIO(download_bytes(drive, fid)))
-        for c in QUEUE_COLS:
-            if c not in df.columns:
-                df[c] = None
-        return df
-    except Exception as e:
-        log(f"  WARNING: could not read queue ({str(e)[:80]}) — returning empty.")
-        return pd.DataFrame(columns=QUEUE_COLS)
+    for c in QUEUE_COLS:
+        if c not in df.columns:
+            df[c] = None
+    return df
 
 
 def save_queue(drive, index_id: str, df: pd.DataFrame) -> None:
+    require_readable(index_id, "processing_queue.parquet")
     buf = io.BytesIO()
     df.to_parquet(buf, index=False)
     buf.seek(0)
@@ -509,18 +507,13 @@ def save_queue(drive, index_id: str, df: pd.DataFrame) -> None:
 
 def load_parquet(drive, index_id: str, filename: str,
                  cols: list[str]) -> pd.DataFrame:
-    fid = find_file(drive, index_id, filename)
-    if not fid:
+    df = read_table(drive, index_id, filename, find_file, download_bytes)
+    if df is None:
         return pd.DataFrame(columns=cols)
-    try:
-        df = pd.read_parquet(io.BytesIO(download_bytes(drive, fid)))
-        for c in cols:
-            if c not in df.columns:
-                df[c] = None
-        return df[cols]
-    except Exception as e:
-        log(f"  WARNING: could not read {filename} ({str(e)[:80]}) — fresh.")
-        return pd.DataFrame(columns=cols)
+    for c in cols:
+        if c not in df.columns:
+            df[c] = None
+    return df[cols]
 
 
 def load_table(drive, index_id: str, filename: str,
@@ -542,22 +535,18 @@ def load_table(drive, index_id: str, filename: str,
     same guarantee for every other shared table. Use load_parquet only when you want a
     projection you are NOT going to save back.
     """
-    fid = find_file(drive, index_id, filename)
-    if not fid:
+    df = read_table(drive, index_id, filename, find_file, download_bytes)
+    if df is None:
         return pd.DataFrame(columns=cols)
-    try:
-        df = pd.read_parquet(io.BytesIO(download_bytes(drive, fid)))
-        for c in cols:
-            if c not in df.columns:
-                df[c] = None
-        return df
-    except Exception as e:
-        log(f"  WARNING: could not read {filename} ({str(e)[:80]}) — fresh.")
-        return pd.DataFrame(columns=cols)
+    for c in cols:
+        if c not in df.columns:
+            df[c] = None
+    return df
 
 
 def save_parquet(drive, index_id: str, filename: str,
                  df: pd.DataFrame) -> None:
+    require_readable(index_id, filename)
     buf = io.BytesIO()
     df.to_parquet(buf, index=False)
     buf.seek(0)
@@ -704,8 +693,8 @@ def persist_gemini_usage(drive, index_id: str, summary: dict, doc_type: str,
         save_parquet(drive, index_id, "gemini_usage.parquet", df)
         log(f"  gemini_usage: logged {len(recs)} bucket rows "
             f"(ok={sum(r['ok'] for r in recs)}).")
-    except Exception as e:
-        log(f"  WARNING: gemini_usage logging failed ({str(e)[:80]}).")
+    except (Exception, UnreadableTable) as e:
+        log(f"  WARNING: gemini_usage logging failed ({str(e)[:120]}).")
 
 
 def salvage_json_objects(text: str) -> list[dict]:

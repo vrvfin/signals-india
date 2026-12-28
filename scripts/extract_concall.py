@@ -56,6 +56,7 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 
+from drive_io import read_table, require_readable    # an unreadable table is never saved over
 from guidance_value import parse_guidance_value   # typed guidance parse (2026-07-18)
 from gemini_pool import (BucketPool, AllBucketsExhausted, FatalCallError,
                          load_keys, load_keys_multi)
@@ -201,21 +202,17 @@ QUEUE_COLS = ["doc_id", "key", "isin", "symbol", "company_name", "doc_type",
 
 
 def load_queue(drive, index_id) -> pd.DataFrame:
-    fid = find_file(drive, index_id, "processing_queue.parquet")
-    if not fid:
+    df = read_table(drive, index_id, "processing_queue.parquet", find_file, download_bytes)
+    if df is None:
         return pd.DataFrame(columns=QUEUE_COLS)
-    try:
-        df = pd.read_parquet(io.BytesIO(download_bytes(drive, fid)))
-        for c in QUEUE_COLS:
-            if c not in df.columns:
-                df[c] = None
-        return df
-    except Exception as e:
-        log(f"  WARNING: could not read queue ({str(e)[:80]}) — returning empty.")
-        return pd.DataFrame(columns=QUEUE_COLS)
+    for c in QUEUE_COLS:
+        if c not in df.columns:
+            df[c] = None
+    return df
 
 
 def save_queue(drive, index_id, df: pd.DataFrame) -> None:
+    require_readable(index_id, "processing_queue.parquet")
     buf = io.BytesIO()
     df.to_parquet(buf, index=False)
     buf.seek(0)
@@ -352,27 +349,23 @@ MGMT_CRED_COLS = [
 # ------------------------------------------------------------------ #
 
 def _load_parquet(drive, index_id, filename, cols) -> pd.DataFrame:
-    fid = find_file(drive, index_id, filename)
-    if not fid:
+    df = read_table(drive, index_id, filename, find_file, download_bytes)
+    if df is None:
         return pd.DataFrame(columns=cols)
-    try:
-        df = pd.read_parquet(io.BytesIO(download_bytes(drive, fid)))
-        for c in cols:
-            if c not in df.columns:
-                df[c] = None
-        # RETURN THE FRAME AS IT IS. This used to `return df[cols]`, which SLICES: every
-        # caller here reads a shared table and writes it straight back, so any column
-        # this module's list did not name was DELETED for every other pipeline that
-        # relies on it. quarterly_facts and guidance_tracker are both written by three
-        # different extractors, each with its own hand-maintained list.
-        # Adding a missing column (above) is safe and wanted; removing one is not.
-        return df
-    except Exception as e:
-        log(f"  WARNING: could not read {filename} ({str(e)[:80]}) — fresh.")
-        return pd.DataFrame(columns=cols)
+    for c in cols:
+        if c not in df.columns:
+            df[c] = None
+    # RETURN THE FRAME AS IT IS. This used to `return df[cols]`, which SLICES: every
+    # caller here reads a shared table and writes it straight back, so any column
+    # this module's list did not name was DELETED for every other pipeline that
+    # relies on it. quarterly_facts and guidance_tracker are both written by three
+    # different extractors, each with its own hand-maintained list.
+    # Adding a missing column (above) is safe and wanted; removing one is not.
+    return df
 
 
 def _save_parquet(drive, index_id, filename, df: pd.DataFrame) -> None:
+    require_readable(index_id, filename)
     buf = io.BytesIO()
     df.to_parquet(buf, index=False)
     buf.seek(0)

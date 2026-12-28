@@ -324,10 +324,18 @@ def test_coverage():
         check(f"{s}: downloads fetch through a retried _fetch_bytes, parse outside it",
               fetch is not None and _decorated_retrying(fetch) and uses
               and not any(_decorated_retrying(defs[d]) for d in ("download_parquet", "download_csv")))
+    # Since 23 Dec 2026 their table loaders/savers use drive_io (test_unreadable_table.py).
+    # Everything else in these live files stays plain: callers wrap the lookups themselves.
+    table_io = {"load_queue", "save_queue", "load_parquet", "load_table", "save_parquet",
+                "_load_parquet", "_save_parquet"}
+    names = {"drive_call", "retrying", "read_table", "require_readable"}
     for shared_file in ("_extractor_base.py", "ingest_company_docs.py", "extract_concall.py"):
-        src = open(os.path.join(SCRIPTS, shared_file), encoding="utf-8").read()
-        check(f"{shared_file} untouched (no drive_io / retrying)",
-              "retrying" not in src and "drive_io" not in src)
+        tree = ast.parse(open(os.path.join(SCRIPTS, shared_file), encoding="utf-8").read())
+        users = {f.name for f in tree.body if isinstance(f, ast.FunctionDef)
+                 and any(isinstance(n, ast.Name) and n.id in names for n in ast.walk(f))}
+        users.discard("main")                    # ingest: stops when the tracker is unreadable
+        check(f"{shared_file}: only the table loaders and savers use drive_io",
+              users and users <= table_io, sorted(users - table_io))
 
 
 # ----------------------------------------------------------------- 4 PEAD scan

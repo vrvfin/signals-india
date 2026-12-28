@@ -18,13 +18,16 @@ OSError subclass (MRO: ServerNotFoundError -> HttpLib2Error -> Exception), so th
 OSError-based transient tuple used elsewhere in this repo would not have caught
 it. Same for google.auth's TransportError. Both are listed explicitly below.
 
-This module is OPT-IN. `_extractor_base.py` is deliberately NOT touched, so the
-live Phase-2 / backfill path keeps byte-identical behaviour (CLAUDE.md rules 3+5).
+This module is OPT-IN, with one exception since 23 Dec 2026 (approved by the user):
+the shared-table loaders and savers of `_extractor_base.py`, `ingest_company_docs.py`
+and `extract_concall.py` go through read_table() / require_readable() below. Nothing
+else in those live files uses it (CLAUDE.md rules 3+5).
 """
 from __future__ import annotations
 
 import functools
 import hashlib
+import io
 import json
 import os
 import re
@@ -193,6 +196,68 @@ def retrying(fn, attempts: int = LOOKUP_ATTEMPTS):
         label = f"{fn.__name__} {name}".strip()
         return drive_call(lambda: fn(*args, **kwargs), attempts=attempts, label=label)
     return wrapped
+
+
+# --------------------------------------------------------- shared tables ----
+
+# 13 Nov 2026, 13:22 UTC: Drive refused ONE read of processing_queue.parquet. The
+# loader answered with an empty table, the backfill added its new rows and saved
+# that, and 40,325 rows became 366. For five weeks, documents already summarised
+# were downloaded and read again. So a failed read is remembered here, and no
+# saver writes over a table whose last read failed.
+_FAILED_READS: dict = {}               # (folder id, file name) -> why
+
+
+class UnreadableTable(SystemExit):
+    """A save was refused: the table's last read failed, so what the job holds is not
+    the whole table.
+
+    A SystemExit on purpose. The readers catch `Exception` for each document and mark
+    it `error`, and such a document is never read again. This ends the job instead: its
+    lock is released, the documents stay waiting and the next run does them. A
+    best-effort write that must not end its job catches this class by name."""
+
+
+def read_table(drive, folder_id: str, name: str, find_file, download_bytes):
+    """One shared parquet from Drive, or None when it is not there or cannot be read.
+
+    Lookup and download are retried for about a minute (drive_call); the parse is not,
+    a damaged file stays damaged. On None the loaders hand back an empty table as they
+    always did, so a mail or a page still goes out, but the failure is remembered and
+    require_readable() then refuses to save over the table until a later read works. A
+    failed LOOKUP still raises, and is remembered too: some callers catch it."""
+    fid = None
+    try:
+        fid = drive_call(lambda: find_file(drive, folder_id, name), label=name)
+        if not fid:
+            return None
+        data = drive_call(lambda: download_bytes(drive, fid), label=name)
+        df = pd.read_parquet(io.BytesIO(data))
+    except Exception as e:                           # noqa: BLE001 - remembered, see above
+        # Google's own reason, never cut off: on 13 Nov the log line ended before it.
+        named = ", ".join(sorted(_http_reasons(e))) or str(e)[:120]
+        why = _FAILED_READS[(folder_id, name)] = f"{_classify(e)[1]}: {named}"
+        if fid is None:
+            raise
+        log(f"  WARNING: could not read {name} ({why}) - carrying on without it; "
+            f"it will not be saved over.")
+        return None
+    _FAILED_READS.pop((folder_id, name), None)
+    return df
+
+
+def read_failure(folder_id: str, name: str) -> str:
+    """Why this table's last read failed; "" when it did not."""
+    return _FAILED_READS.get((folder_id, name), "")
+
+
+def require_readable(folder_id: str, name: str) -> None:
+    """Stop here if the table's last read failed. First line of every saver, and right
+    after the load in a job that would otherwise work for nothing."""
+    why = read_failure(folder_id, name)
+    if why:
+        raise UnreadableTable(f"STOPPED: {name} could not be read ({why}). It was not saved over, "
+                              f"so nothing in it is lost. The next run tries again.")
 
 
 # ---------------------------------------------------------------- cache ----

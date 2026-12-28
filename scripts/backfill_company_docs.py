@@ -46,6 +46,7 @@ from ingest_company_docs import (
     upload_bytes, download_pdf, screener_session,
     load_queue, save_queue, load_symbol_isin_map, QUEUE_COLS, UA,
 )
+from drive_io import require_readable
 
 
 # ICRA serves the rationale as a JS-rendered HTML page whose real content is an
@@ -390,13 +391,17 @@ def concall_box_link_type(text: str, href: str = "") -> str | None:
 def backfill(symbol: str, isin: str = "", want_types: set[str] | None = None,
              max_docs: int = 0, dry_run: bool = False,
              drive=None, repo_id=None, index_id=None,
-             since: str | None = None, bse_code: str = "") -> dict:
+             since: str | None = None, bse_code: str = "",
+             saved_reports: dict | None = None) -> dict:
     """Fetch full doc history for one company, queue NEW docs. Returns counts.
 
     `since` (ISO date, T12): drop documents older than this date BEFORE the
     `max_docs` cap, so a deep request ("10 years") is not truncated to newest-N.
     `bse_code`: Screener URL fallback token for BSE-only companies (no NSE symbol),
     and enables the BSE-website Annual-Report search to fill years Screener misses.
+    `saved_reports` ({(company key, doc_id): when it was read}): annual reports whose
+    summary is saved already. One the tracker has no row for is recorded as done, not
+    downloaded and read a second time (the tracker lost 1,431 of them on 13 Nov 2026).
     Defaults keep behaviour byte-for-byte identical for existing callers."""
     want_types = want_types or set(SUBSECTION_TYPES.values())
     run_date = dt.date.today()
@@ -433,14 +438,20 @@ def backfill(symbol: str, isin: str = "", want_types: set[str] | None = None,
     key = isin if isin else symbol
     counts = {"found": len(docs), "new": 0, "downloaded": 0,
               "dup": 0, "download_fail": 0, "drhp_docs": []}
+    read_on = {d["doc_id"]: saved_reports[(key, d["doc_id"])] for d in docs
+               if d["doc_type"] == "annual_report"
+               and (key, d["doc_id"]) in (saved_reports or {})}
 
     if dry_run:
         for d in docs:
             print(f"    [{d['doc_type']:<14}] {d['announcement_date']}  "
-                  f"{d['title'][:50]}")
+                  f"{d['title'][:50]}"
+                  + ("  (summary saved)" if d["doc_id"] in read_on else ""))
         return counts
 
     queue = load_queue(drive, index_id)
+    # Without the tracker every document looks new, and none could be recorded.
+    require_readable(index_id, "processing_queue.parquet")
     # Retry previously failed downloads: drop their old rows so they re-attempt,
     # and DON'T treat their keys as known. Successful (pending/done) rows stay known.
     def _key(s): return s["doc_id"].astype(str) + "__" + s["announcement_date"].astype(str).str[:10]
@@ -452,10 +463,12 @@ def backfill(symbol: str, isin: str = "", want_types: set[str] | None = None,
     # (live or backfill, pending or done).
     def _month_key(comp_key, ann): return f"{comp_key}__{str(ann)[:7]}"
     known_concall_month: set[str] = set()
+    wanted_again: set[str] = set()
     if not queue.empty:
         # Retry rows whose PDF never landed (download_failed) OR aged out before
         # extraction (expired): drop them so the doc re-downloads + re-queues.
         retry_mask = queue["status"].astype(str).isin(["download_failed", "expired"])
+        wanted_again = set(_key(queue[retry_mask]))
         queue = queue[~retry_mask].reset_index(drop=True)
         known = set(_key(queue)) if not queue.empty else set()
         if not queue.empty:
@@ -470,6 +483,21 @@ def backfill(symbol: str, isin: str = "", want_types: set[str] | None = None,
                                qr.get("announcement_date")))
     else:
         known = set()
+
+    def _row(d, status, drive_file_id="", processed_at=""):
+        return {
+            "doc_id": d["doc_id"], "key": key, "isin": isin,
+            "symbol": symbol, "company_name": symbol,
+            "doc_type": d["doc_type"], "title": d["title"], "description": "",
+            "announcement_date": str(d["announcement_date"]),
+            "pdf_url": d["pdf_url"], "drive_file_id": drive_file_id,
+            "status": status,
+            "discovered_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "processed_at": processed_at,
+            "source": "backfill",      # enqueue origin -> backfill extractor only
+            "period": _period_for(d["doc_type"], d["announcement_date"]),  # T12
+            "content_sha256": "",      # T12 reserved (Stage C)
+        }
 
     new_rows = []
     for d in docs:
@@ -492,6 +520,15 @@ def backfill(symbol: str, isin: str = "", want_types: set[str] | None = None,
             if mk in known_concall_month:
                 counts["dup"] += 1
                 continue
+        # Summarised already, and the tracker has forgotten it: give it its row back.
+        # A row the tracker still holds as expired / download_failed was asked for again.
+        if d["doc_id"] in read_on and dedup_key not in wanted_again:
+            new_rows.append(_row(d, "done", processed_at=read_on[d["doc_id"]]))
+            known.add(dedup_key)
+            counts["saved"] = counts.get("saved", 0) + 1
+            log(f"  = {d['doc_type']:<14} {d['announcement_date']}  "
+                f"{d['title'][:40]} (summary saved {read_on[d['doc_id']][:10]}, not downloaded)")
+            continue
         drive_file_id, status = "", "pending"
         try:
             fetched = fetch_document(session, d["pdf_url"])
@@ -514,19 +551,7 @@ def backfill(symbol: str, isin: str = "", want_types: set[str] | None = None,
         known.add(dedup_key)
         if d["doc_type"] == "concall":
             known_concall_month.add(_month_key(key, d["announcement_date"]))
-        new_rows.append({
-            "doc_id": d["doc_id"], "key": key, "isin": isin,
-            "symbol": symbol, "company_name": symbol,
-            "doc_type": d["doc_type"], "title": d["title"], "description": "",
-            "announcement_date": str(d["announcement_date"]),
-            "pdf_url": d["pdf_url"], "drive_file_id": drive_file_id,
-            "status": status,
-            "discovered_at": dt.datetime.now().isoformat(timespec="seconds"),
-            "processed_at": "",
-            "source": "backfill",      # enqueue origin -> backfill extractor only
-            "period": _period_for(d["doc_type"], d["announcement_date"]),  # T12
-            "content_sha256": "",      # T12 reserved (Stage C)
-        })
+        new_rows.append(_row(d, status, drive_file_id))
         counts["new"] += 1
         time.sleep(0.4)             # polite to BSE/CRISIL
 

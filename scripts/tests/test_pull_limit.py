@@ -84,6 +84,7 @@ def pull(queue_rows, per_company, *argv, companies=100):
                      acquire_lock=lambda *a, **k: True, release_lock=lambda *a, **k: None,
                      load_queue=lambda *a: pd.DataFrame(queue_rows), save_queue=lambda *a: None,
                      build_coverage=lambda q: q, coverage_lookup=lambda c: {},
+                     load_saved_reports=lambda *a: {},
                      save_coverage=lambda *a: None, load_pagecheck=lambda *a: pd.DataFrame(),
                      upsert_pagecheck=lambda a, b: pd.DataFrame(b), save_pagecheck=lambda *a: None,
                      build_company_order=lambda *a: order), \

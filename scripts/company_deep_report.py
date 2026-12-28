@@ -1859,6 +1859,7 @@ def process_one(svc, root, pool, universe, fund, results, ridx, token,
         index_id = None
         try:
             from _extractor_base import acquire_lock, release_lock
+            from drive_io import UnreadableTable
             index_id = _folder_id(svc, "company_repo/_index", root)
             if not index_id or not acquire_lock(svc, index_id, "_extract.lock",
                                                 "deepdive_backfill", wait_min=0.5,
@@ -1870,7 +1871,7 @@ def process_one(svc, root, pool, universe, fund, results, ridx, token,
                 c = _backfill(symbol, isin, bse_code=str(bse_code or ""))
                 print(f"    backfill: {c.get('downloaded',0)} new doc(s), "
                       f"{c.get('found',0)} on Screener")
-        except Exception as e:
+        except (Exception, UnreadableTable) as e:
             print(f"    backfill skipped ({type(e).__name__}: {str(e)[:80]})")
         finally:
             if index_id:
