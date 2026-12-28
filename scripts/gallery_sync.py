@@ -74,6 +74,11 @@ PAGES = {
                                         "cmd": ["guru/breakouts/build_pages.py"]},
     "gallery_breakout_continuation.html": {"sets": ["all"], "late": True,
                                         "cmd": ["guru/breakouts/build_pages.py"]},
+    # same private job; needs guru/live_setups.py inputs as new as the Drive prices
+    "gallery_momo.html":               {"sets": ["all"], "late": True,
+                                        "cmd": ["guru/breakouts/momo_page.py"]},
+    "gallery_momo_funnel.html":        {"sets": ["all"], "late": True,
+                                        "cmd": ["guru/breakouts/momo_funnel_page.py"]},
     "gallery_new_today.html":          {"sets": ["all"], "cmd": BG + ["--view", "new"] + MCAP},
     "gallery_tracker.html":            {"sets": ["all", "pf"], "cmd": ["scripts/build_tracker_html.py"]},
     "gallery_darvas.html":             {"sets": ["all"], "drive": ("_daily", "darvas_gallery.html"),
