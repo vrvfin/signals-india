@@ -8,6 +8,7 @@ name: Chart galleries (after Phase 1)
 #   after Phase 1 ("Daily Pipeline Execution")  -> all pages
 #   after the guru screen (runs ~23:00 IST)      -> the guru page only
 #   then, after Phase 1 only, job `setups`        -> gallery_setups.html + the two breakout pages
+#                                                   + the two Momo pages
 #                                                   (private Drive job)
 #
 # PRIVACY: the repo is public, so this log is public. The PF pages (holdings) are
@@ -207,3 +208,4 @@ jobs:
         run: >-
           python scripts/gallery_sync.py publish --owner ci --since "$SINCE"
           --only gallery_setups.html gallery_breakout_today.html gallery_breakout_continuation.html
+          gallery_momo.html gallery_momo_funnel.html

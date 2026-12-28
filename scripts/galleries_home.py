@@ -66,6 +66,8 @@ MENU = [
     ("Market", "gallery_setups.html", "Top-20 setups"),
     ("Market", "gallery_breakout_today.html", "Breakout today"),
     ("Market", "gallery_breakout_continuation.html", "Breakout continuation"),
+    ("Market", "gallery_momo.html", "Momo top 15"),
+    ("Market", "gallery_momo_funnel.html", "Momo funnel"),
     ("Market", "gallery_darvas.html", "Darvas boxes"),
     ("Market", "gallery_zanger.html", "Zanger patterns"),
     ("Market", "gallery_guidance_watchlist.html", "Guidance watchlist"),
