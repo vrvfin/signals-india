@@ -406,6 +406,7 @@ class Cards:
         self.research = research if research is not None else _EMPTY
         self.news = news or {}                     # symbol.upper() -> news text
         self.targets = None                        # price_targets.Targets, read on first use
+        self.flags = None                          # stock_flags.Flags, read on first use
         self.name_by = {}
         if not grades.empty and {"symbol", "company_name"} <= set(grades.columns):
             for _, r in grades.iterrows():
@@ -796,6 +797,19 @@ class Cards:
                 else PT.Targets.from_drive(lambda: _read_parquet(
                     _DRIVE, _folder(_DRIVE, "company_repo/_index"), PT.TABLE)))
         return self.targets.card(sym, odf)
+
+    def flags_line(self, sym):
+        """Circuit limit, MTF, promoter trades, size and watch lists (stock_flags.py).
+        Loaded like the price targets; "" when the table is missing or unreadable."""
+        if self.flags is None:
+            import stock_flags as SF
+            local = os.environ.get("STOCK_FLAGS_DIR")         # preview tables before upload
+            self.flags = (
+                SF.Flags.from_drive(lambda n: pd.read_parquet(os.path.join(local, n))) if local
+                else SF.Flags() if _DRIVE is None
+                else SF.Flags.from_drive(lambda n: _read_parquet(
+                    _DRIVE, _folder(_DRIVE, "company_repo/_index"), n)))
+        return self.flags.card(sym)
 
     def research_card(self, sym, name, isin="", days=45, max_items=3):
         """Recent research (research_index) mentioning this company — same matching
@@ -1300,6 +1314,7 @@ def build_html(ranked, omap, cards: Cards, mcap_map, days, title="📊 Signals g
             + "</div>",
             annot.get(s.upper(), ""),
             f'<div class="row">{cards.mcap(s, mcap_map)}{cards.grades_strip(s)}</div>',
+            cards.flags_line(s),
             cards.quarterly(s), cards.growth_blob(s), cards.guidance_panel(s),
             cards.llm_summary(s), cards.news_card(s, nmj),
             cards.targets_card(s, omap.get(s)),
