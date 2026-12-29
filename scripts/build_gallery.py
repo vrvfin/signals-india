@@ -407,6 +407,7 @@ class Cards:
         self.news = news or {}                     # symbol.upper() -> news text
         self.targets = None                        # price_targets.Targets, read on first use
         self.flags = None                          # stock_flags.Flags, read on first use
+        self.details = None                        # stock_details.Details, read on first use
         self.name_by = {}
         if not grades.empty and {"symbol", "company_name"} <= set(grades.columns):
             for _, r in grades.iterrows():
@@ -811,6 +812,18 @@ class Cards:
                     _DRIVE, _folder(_DRIVE, "company_repo/_index"), n)))
         return self.flags.card(sym)
 
+    def details_card(self, sym):
+        """Everything held on the company, folded under its chart (stock_details.py)."""
+        if self.details is None:
+            import stock_details as SD
+            local = os.environ.get("STOCK_DETAILS_DIR")       # preview table before upload
+            self.details = (
+                SD.Details.from_reader(lambda n: pd.read_parquet(os.path.join(local, n))) if local
+                else SD.Details() if _DRIVE is None
+                else SD.Details.from_reader(lambda n: _read_parquet(
+                    _DRIVE, _folder(_DRIVE, "company_repo/_index"), n)))
+        return self.details.card(sym)
+
     def research_card(self, sym, name, isin="", days=45, max_items=3):
         """Recent research (research_index) mentioning this company — same matching
         as daily_brief.company_research (isins/companies blob; no symbol column)."""
@@ -1104,6 +1117,15 @@ _TPL = """<!doctype html><html><head><meta charset="utf-8">
  .today{background:#fff3a0;border-left:4px solid #e65100;padding:2px 6px;font-weight:600;border-radius:3px}
  .card.upd{border:2px solid #e65100;box-shadow:0 0 0 3px rgba(230,81,0,.12)}
  .updbar{background:#e65100;color:#fff;font-size:13px;font-weight:800;padding:4px 10px;border-radius:5px;margin:3px 0}
+ .ad{margin-top:6px;border-top:1px solid #e3e7ee;font-size:12px;line-height:1.45;color:#333}
+ .ad summary{cursor:pointer;padding:6px 2px;font-size:13px;font-weight:700;color:#1a3d6e}
+ .ad summary span{font-size:11px;font-weight:400;color:#666}
+ .ads{margin:0 0 9px;overflow-x:auto}
+ .ads h4{margin:0 0 2px;font-size:12.5px;color:#1a3d6e}
+ .ads ul{margin:0;padding-left:17px}
+ .ads td,.ads th{padding:2px 7px;text-align:right;border-bottom:1px solid #eef1f5;white-space:nowrap}
+ .ads td:first-child{text-align:left}
+ .adn{color:#666;margin-bottom:5px}
  .dlfail{font-size:11px;color:#96231a;background:#fdecea;border:1px solid #f5c6c0;border-radius:4px;padding:5px 7px;margin:4px 0}
 </style></head><body>
 <h1>__TITLE__ — __N__ charts — __DATE__ (rendered in your browser)</h1>
@@ -1332,7 +1354,7 @@ def build_html(ranked, omap, cards: Cards, mcap_map, days, title="📊 Signals g
                     if s.upper() in failed_syms or s in failed_syms else
                     f'<div style="font-size:11px;color:#999;padding:6px 2px">'
                     f'No chart/price data for this name (no OHLCV feed).</div>')
-            card_html.append(f'<div class="card{upd_cls}">{meta}{note}</div>')
+            card_html.append(f'<div class="card{upd_cls}">{meta}{note}{cards.details_card(s)}</div>')
             continue
         data[str(cid)] = {"c": c, "v": v, "e20": e20, "e50": e50}
         if not resample:          # a 10-DAY line belongs on daily candles only
@@ -1363,7 +1385,7 @@ def build_html(ranked, omap, cards: Cards, mcap_map, days, title="📊 Signals g
                      ' · <b style="color:#8E24AA">━ 10 DMA</b> (10-day average)')
                   + '</div>')
         card_html.append(f'<div class="card{upd_cls}">{meta}{legend}'
-                         f'<div class="chart" id="ch{cid}"></div></div>')
+                         f'<div class="chart" id="ch{cid}"></div>{cards.details_card(s)}</div>')
     now = datetime.now()
     n_behind = sum(1 for d in bar_dates.values() if mkt_date and d < mkt_date)
     banner = _freshness_banner(mkt_date, now.date(), n_behind, len(bar_dates))
