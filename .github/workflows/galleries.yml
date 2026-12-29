@@ -62,6 +62,15 @@ jobs:
           } > .env
           echo "SINCE=$(date +%s)" >> "$GITHUB_ENV"
 
+      # Circuit limit, MTF, promoter trades, size and watch lists: one line on every card.
+      # First, because every page below draws it. A source that fails keeps its last good
+      # values; if the whole step fails the pages show the previous table.
+      - name: Stock flags (NSE + AMFI -> Drive)
+        if: env.GURU_ONLY != 'true'
+        continue-on-error: true
+        timeout-minutes: 10
+        run: python scripts/stock_flags.py
+
       # ---- market galleries (same commands + --min-mcap 150 as gallery_all.bat) ----
       - name: Full gallery
         if: env.GURU_ONLY != 'true'
