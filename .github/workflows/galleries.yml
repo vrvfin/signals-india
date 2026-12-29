@@ -71,6 +71,14 @@ jobs:
         timeout-minutes: 10
         run: python scripts/stock_flags.py
 
+      # All details: about 20 per-company tables read once here into one small table that
+      # every page folds under its charts. If it fails, the pages use the previous table.
+      - name: Company details (Drive tables -> one table)
+        if: env.GURU_ONLY != 'true'
+        continue-on-error: true
+        timeout-minutes: 10
+        run: python scripts/stock_details.py
+
       # ---- market galleries (same commands + --min-mcap 150 as gallery_all.bat) ----
       - name: Full gallery
         if: env.GURU_ONLY != 'true'
