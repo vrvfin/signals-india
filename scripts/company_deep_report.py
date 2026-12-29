@@ -69,6 +69,11 @@ class UnresolvedToken(Exception):
     instead of writing an empty report under company_repo/<token>/."""
     pass
 
+class AmbiguousCompany(UnresolvedToken):
+    """The token only looks like part of one or more names — nobody is there to pick, so
+    stop. Taking the first hit built EVANS Electric for "VANS" (29 Dec 2026)."""
+    pass
+
 SCRIPTS_DIR = _SCRIPTS_DIR
 INTER_CALL_SLEEP = 6.0
 
@@ -288,10 +293,12 @@ def enqueue_tokens(svc, root, tokens, owner="streamlit", requeue=False) -> int:
     return added["n"]
 
 def resolve_isin(token, universe, interactive=False):
-    """token may be ISIN / NSE symbol / BSE code / name -> (isin, symbol, name, bse_code).
+    """token may be ISIN / NSE symbol / BSE symbol / BSE code / name
+    -> (isin, symbol, name, bse_code). No match at all -> (token, token, token, None).
 
-    Falls back to fuzzy (contains) name match. If multiple hits and interactive=True,
-    prompts user to pick; otherwise returns first hit.
+    Part of a name is accepted only when exactly ONE company has a word starting with it.
+    Otherwise interactive=True asks which one; without a person, AmbiguousCompany is raised
+    (it is an UnresolvedToken, so the queue drain marks the row `error` with the choices).
     """
     if universe is None or universe.empty:
         return (token, token, token, None)
@@ -299,6 +306,7 @@ def resolve_isin(token, universe, interactive=False):
     isin_c = cols.get("isin"); sym_c = cols.get("symbol") or cols.get("nse_symbol")
     name_c = cols.get("name") or cols.get("company") or cols.get("company_name")
     bse_c  = cols.get("bse_code") or cols.get("scrip_code") or cols.get("bsecode")
+    bsym_c = cols.get("bse_symbol")
     t = str(token).strip()
     def row_out(r):
         raw_bse = r[bse_c] if bse_c else None
@@ -321,6 +329,9 @@ def resolve_isin(token, universe, interactive=False):
     if sym_c:
         hit = universe[universe[sym_c].astype(str).str.upper() == t.upper()]
         if not hit.empty: return row_out(hit.iloc[0])
+    if bsym_c and t:            # after NSE: a few BSE symbols are another company's NSE symbol
+        hit = universe[universe[bsym_c].fillna("").astype(str).str.strip().str.upper() == t.upper()]
+        if not hit.empty: return row_out(hit.iloc[0])
     if bse_c and t.isdigit():
         # bse_code is numeric in CSV so pandas reads it as float -> "522101.0"
         # normalise by converting to Int64 string before comparing
@@ -331,12 +342,31 @@ def resolve_isin(token, universe, interactive=False):
     if name_c:
         hit = universe[universe[name_c].astype(str).str.lower() == t.lower()]
         if not hit.empty: return row_out(hit.iloc[0])
-    # fuzzy fallback — partial name contains
-    if name_c:
-        fuzzy = universe[universe[name_c].astype(str).str.contains(t, case=False, na=False, regex=False)]
+        # the same name written without (or with) "Limited" / "Ltd"
+        def plain(s):
+            return re.sub(r"\s+(limited|ltd)\.?$", "", str(s).strip().lower())
+        hit = universe[universe[name_c].map(plain) == plain(t)]
+        if len(hit) == 1: return row_out(hit.iloc[0])
+    # fuzzy fallback — part of a name
+    if name_c and t:
+        names = universe[name_c].astype(str)
+        fuzzy = universe[names.str.contains(t, case=False, na=False, regex=False)]
         if not fuzzy.empty:
-            if len(fuzzy) == 1 or not interactive:
-                return row_out(fuzzy.iloc[0])
+            # a word must START with the token: "vans" is not "Evans"
+            word = fuzzy[fuzzy[name_c].astype(str).str.contains(
+                r"(?<![A-Za-z0-9])" + re.escape(t), case=False, na=False, regex=True)]
+            if len(word) == 1:
+                return row_out(word.iloc[0])
+            if not interactive:
+                near = word if not word.empty else fuzzy
+                raise AmbiguousCompany(
+                    f"'{t}' is not an exact symbol, code or name; it could be "
+                    + ", ".join(f"{r[name_c]} ({r[isin_c] if isin_c else '?'})"
+                                for _, r in near.head(5).iterrows())
+                    + (f" and {len(near) - 5} more" if len(near) > 5 else "")
+                    + ". Use the ISIN or exact symbol.")
+            if not word.empty:
+                fuzzy = word
             print(f"\nMultiple matches for '{t}':")
             for i, (_, r) in enumerate(fuzzy.head(10).iterrows(), 1):
                 n = str(r[name_c]) if name_c else "?"
@@ -2163,7 +2193,10 @@ def main():
     if args.resolve_only and args.names:
         universe = _load_universe(svc, root)
         for t in [x.strip() for x in args.names.split(",") if x.strip()]:
-            isin, symbol, name, _ = resolve_isin(t, universe, interactive=args.interactive)
+            try:
+                isin, symbol, name, _ = resolve_isin(t, universe, interactive=args.interactive)
+            except AmbiguousCompany as exc:
+                print(f"Could not resolve: {exc}"); sys.exit(1)
             if isin == t and symbol == t:
                 print(f"Could not resolve: {t}"); sys.exit(1)
             print(f"Resolved: {name} ({symbol} / {isin})")
@@ -2224,7 +2257,7 @@ def main():
 
     if args.names:
         tokens = [t.strip() for t in args.names.split(",") if t.strip()]
-        recs = []
+        recs, unresolved = [], []
         for t in tokens:
             if deadline_ts and time.monotonic() >= deadline_ts:
                 print("  Deadline reached — stopping (remaining tokens not processed)."); break
@@ -2237,6 +2270,7 @@ def main():
                     recs.append(rec)
             except UnresolvedToken as exc:
                 print(f"  SKIP '{t}': {exc}")
+                unresolved.append(t)
             except AllBucketsExhausted as exc:
                 print(f"  All Gemini buckets exhausted — stopping. ({exc})")
                 break
@@ -2251,6 +2285,9 @@ def main():
                                       r.get("name",""), r.get("symbol",""), r.get("isin",""))
             update_index(svc, root, [_strip_internal(r) for r in recs])
         _record_usage(pool)
+        if unresolved and len(unresolved) == len(tokens):   # nothing built: not a green run
+            print(f"ERROR: no report for {', '.join(unresolved)} — company not identified.")
+            sys.exit(1)
         return
 
     queue = _dedup_queue(_read_parquet(svc, DRIVE["queue"], root))

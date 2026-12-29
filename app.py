@@ -4263,12 +4263,15 @@ def page_deep_dive():
                 import sys as _sys, os as _os
                 _sdir = _os.path.join(_os.path.dirname(__file__), "scripts")
                 if _sdir not in _sys.path: _sys.path.insert(0, _sdir)
-                from company_deep_report import resolve_isin, enqueue_tokens
+                from company_deep_report import resolve_isin, enqueue_tokens, AmbiguousCompany
 
                 tokens  = [t.strip() for t in company_input.split(",") if t.strip()]
                 resolved, labels, failed = [], [], []
                 for token in tokens:
-                    isin, symbol, name, _ = resolve_isin(token, univ)
+                    try:
+                        isin, symbol, name, _ = resolve_isin(token, univ)
+                    except AmbiguousCompany:
+                        failed.append(token); continue
                     if isin == token and symbol == token:
                         failed.append(token)
                     else:

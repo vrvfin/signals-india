@@ -359,7 +359,10 @@ def resolve_company(token: str, symbol: str, isin: str,
     import company_deep_report as cdr
     svc = cdr.drive_service(); root = os.environ["GDRIVE_FOLDER_ID"]
     universe = cdr._read_csv(svc, cdr.DRIVE["universe"], root)
-    r_isin, r_symbol, r_name, _ = cdr.resolve_isin(token, universe)
+    try:
+        r_isin, r_symbol, r_name, _ = cdr.resolve_isin(token, universe)
+    except cdr.AmbiguousCompany as exc:      # never fetch some other company's documents
+        sys.exit(f"Could not resolve: {exc}")
     return r_symbol.upper(), r_isin
 
 
