@@ -464,8 +464,12 @@ def sec34_valuation_lenses(pack, store, st: pd.DataFrame, mcap_now: float | None
     if st.empty or not mcap_now:
         pack.gap(SEC_LENS, "valuation lenses need statements and today's market cap")
         return {}
+    fys = _fys(st)
+    if not fys:            # newly listed: only quarters filed so far
+        pack.gap(SEC_LENS, "valuation lenses need at least one full year of accounts")
+        return {}
     rows = _year_end_rows(store, pack, st)
-    last = _fys(st)[-1]
+    last = fys[-1]
     now_den = {"pe": NC.pat_series(st).as_map().get(NC.fy_label(last)),
                "ps": NC.revenue_series(st).as_map().get(NC.fy_label(last)),
                "pebitda": NC.ebitda_series(st, "operating_profit").as_map().get(NC.fy_label(last)),

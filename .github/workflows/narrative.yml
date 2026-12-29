@@ -76,7 +76,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             libpango-1.0-0 libpangocairo-1.0-0 libcairo2 \
-            libgdk-pixbuf2.0-0 libffi-dev shared-mime-info
+            libgdk-pixbuf-2.0-0 libffi-dev shared-mime-info
 
       # get_drive() reads GDRIVE_OAUTH_CLIENT_SECRET_PATH — a FILE PATH, not inline JSON.
       # Passing GDRIVE_OAUTH_TOKEN_JSON as a per-step env var (my earlier mistake) left
